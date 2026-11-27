@@ -9,8 +9,35 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def is_critic_only_server(args) -> bool:
+    """Whether this process is a critic-only Tinker gateway (--tinker-model-role critic): one critic trainer, no
+    policy, no inference engines, router or session server."""
+    return getattr(args, "tinker_model_role", "policy") == "critic"
+
+
+def launches_inference_engines(args) -> bool:
+    """Whether this process starts SGLang engines and their router: not under --debug-train-only, nor in a
+    critic-only Tinker gateway."""
+    return not getattr(args, "debug_train_only", False) and not is_critic_only_server(args)
+
+
 def validate_tinker_serve_args(args) -> None:
     """Constraints of the Tinker gateway executors (entry == "serve")."""
+    if is_critic_only_server(args):
+        assert not getattr(
+            args, "tinker_enable_critic", False
+        ), "--tinker-model-role critic serves the critic alone; drop --tinker-enable-critic (the actor/critic pair)"
+        assert args.tinker_train_mode == "full", "--tinker-model-role critic requires --tinker-train-mode full"
+        assert args.train_backend == "megatron", "--tinker-model-role critic requires the Megatron backend"
+        assert not getattr(args, "colocate", False), "--tinker-model-role critic starts no inference engines"
+        assert not args.offload_train, (
+            "--tinker-model-role critic trains one model on its own GPUs, so there is nothing to offload for; "
+            "drop --offload-train"
+        )
+        # The gateway's slot commands return one trainer cell's results (TrainerController._execute_slots).
+        assert not getattr(
+            args, "indep_dp", False
+        ), "--tinker-model-role critic does not support --indep-dp (also set by --ft-components train)"
     if getattr(args, "tinker_enable_critic", False):
         assert args.tinker_train_mode == "full", "--tinker-enable-critic requires --tinker-train-mode full"
         assert args.train_backend == "megatron", "--tinker-enable-critic requires the Megatron backend"

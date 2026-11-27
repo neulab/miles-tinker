@@ -8,6 +8,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from miles.ray.specs.train import compute_critic_args
 from miles.ray.train.group import TrainerController
+from miles.utils.tinker_args import launches_inference_engines
 from ..utils.ray_utils import compute_ray_pin_head_options
 from .rollout.inference_controller import InferenceController
 from .rollout.rollout_executor import RolloutExecutor
@@ -92,7 +93,7 @@ def _create_placement_group(num_gpus) -> PlacementGroupInfo:
 def _get_placement_group_layout(args) -> tuple[int, int]:
     actor_num_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
 
-    if args.debug_train_only:
+    if not launches_inference_engines(args):  # --debug-train-only, or a critic-only Tinker gateway
         return actor_num_gpus, 0
     if args.rollout_external:
         if args.debug_rollout_only:

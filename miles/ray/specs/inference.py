@@ -9,6 +9,7 @@ from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.rollout.session.config import compute_session_server_config
 from miles.router.config import compute_miles_router_config
 from miles.utils import dumper_utils
+from miles.utils.tinker_args import launches_inference_engines
 from miles.utils.workers.argv_utils import config_to_argv, python_argv_prefix
 from miles.utils.workers.launch_gate import GATE_PORT_NAME
 from miles.utils.workers.worker_spec import CommandWorkerSpec, LaunchCommandContext, PortInfo, SchedulingSpec
@@ -17,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 def specs_router(args) -> list[CommandWorkerSpec]:
-    if args.debug_train_only:
+    if not launches_inference_engines(args):
         return []
 
     config = resolve_sglang_config(args)  # TODO avoid resolve repeatedly
@@ -129,7 +130,7 @@ def compute_engine_pool_id(model_idx: int, group_index: int) -> str:
 
 
 def specs_inference_engine(args) -> list[CommandWorkerSpec]:
-    if args.debug_train_only:
+    if not launches_inference_engines(args):
         return []
 
     config = resolve_sglang_config(args)  # TODO avoid resolve repeatedly

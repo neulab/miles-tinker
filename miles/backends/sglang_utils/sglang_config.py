@@ -10,6 +10,7 @@ import yaml
 
 from miles.backends.sglang_utils.arguments import collect_eval_sglang_overrides
 from miles.utils.pydantic_utils import FrozenStrictBaseModel
+from miles.utils.tinker_args import launches_inference_engines
 
 logger = logging.getLogger(__name__)
 
@@ -286,7 +287,7 @@ def resolve_sglang_config(args) -> SglangConfig:
 
 
 def _compute_raw_sglang_config(args) -> _RawSglangConfig:
-    if args.debug_train_only:
+    if not launches_inference_engines(args):
         return _RawSglangConfig(models=[])
 
     eval_num_gpus = args.eval_num_gpus

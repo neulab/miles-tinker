@@ -22,6 +22,7 @@ from miles.tinker.core.service import ExecutorBackend
 from miles.tinker.core.types import ModelRole, UserInputError
 from miles.utils import object_store
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp
+from miles.utils.tinker_args import is_critic_only_server
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,8 @@ PAD_ROW = {
     "pad": True,
 }
 PERF_LOG_NAME = "perf.jsonl"
+# A critic-only gateway logs apart, so that it and the actor's gateway can share one checkpoint root.
+CRITIC_PERF_LOG_NAME = "perf-critic.jsonl"
 # /generate retries mirror miles.utils.http_utils.post: a bounded count with a pause between attempts
 GENERATE_MAX_RETRIES = 3
 GENERATE_RETRY_PAUSE_S = 1.0
@@ -56,7 +59,13 @@ GENERATE_RETRY_PAUSE_S = 1.0
 
 class MilesBackend(ExecutorBackend):
     def __init__(
-        self, args: Namespace, trainer, router_url: str, inference_controller=None, *, role: ModelRole = "policy"
+        self,
+        args: Namespace,
+        trainer,
+        router_url: str | None,
+        inference_controller=None,
+        *,
+        role: ModelRole = "policy",
     ) -> None:
         self.args = args
         self.trainer = trainer
@@ -66,7 +75,8 @@ class MilesBackend(ExecutorBackend):
         self.train_mode = getattr(args, "tinker_train_mode", "lora")
         self.dp_size = _actor_dp_size(args)
         checkpoint_root = getattr(args, "tinker_checkpoint_root", None)
-        self.perf_log_path = Path(checkpoint_root) / PERF_LOG_NAME if checkpoint_root else None
+        perf_log_name = CRITIC_PERF_LOG_NAME if is_critic_only_server(args) else PERF_LOG_NAME
+        self.perf_log_path = Path(checkpoint_root) / perf_log_name if checkpoint_root else None
         # exact (unpadded) per-slot counts of the open optim window
         self._window_counts: dict[int, dict[str, int]] = {}
         # bound lazily to the serving loop; see _generate_session
@@ -83,7 +93,9 @@ class MilesBackend(ExecutorBackend):
 
     async def warmup(self) -> None:
         """Make the engines router-visible: a full base sync for full fine-tuning,
-        an empty update-weights round for LoRA (adapters are pushed per version)."""
+        an empty update-weights round for LoRA (adapters are pushed per version). A critic has no engines."""
+        if self.role == "critic":
+            return
         if self.train_mode == "full":
             await self.trainer.update_weights()
             if getattr(self.args, "check_weight_update_equal", False):
@@ -193,6 +205,8 @@ class MilesBackend(ExecutorBackend):
     # -------- sampling --------
 
     async def sample(self, payload: dict, lora_name: str | None) -> dict:
+        if self.router_url is None:
+            raise UserInputError("this gateway has no inference engines to sample from")
         request = self._generate_request(payload, lora_name)
         session = self._generate_session()
         responses = await asyncio.gather(

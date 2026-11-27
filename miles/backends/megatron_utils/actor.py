@@ -37,6 +37,7 @@ from miles.utils.reloadable_process_group import destroy_process_groups, monkey_
 from miles.utils.replay_base import all_replay_managers, routing_replay_manager
 from miles.utils.test_utils.ft_test_actions import FTTestActionActorExecutor
 from miles.utils.timer import Timer, inverse_timer, timer
+from miles.utils.tinker_args import is_critic_only_server
 from miles.utils.tracking_utils.structured_log import with_logs
 from miles.utils.tracking_utils.tracking import init_tracking
 from miles.utils.types import RolloutBatch
@@ -217,7 +218,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self._asleep = False
 
         if role == "critic":
-            if getattr(args, "tinker_enable_critic", False):
+            if getattr(args, "tinker_enable_critic", False) or is_critic_only_server(args):
                 # HF policy checkpoints do not contain the scalar head. New critic
                 # handles must restore its startup state as well as the backbone.
                 self._critic_initial_head = [

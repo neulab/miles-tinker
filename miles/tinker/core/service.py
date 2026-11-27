@@ -92,6 +92,10 @@ class TinkerService:
     def __init__(self, backend: ExecutorBackend, config: GatewayConfig) -> None:
         if config.enable_critic and config.is_lora:
             raise ValueError("critic serving requires full finetuning")
+        if config.model_role not in ("policy", "critic"):
+            raise ValueError(f"model_role must be policy or critic, got {config.model_role!r}")
+        if config.model_role == "critic" and (config.is_lora or config.enable_critic):
+            raise ValueError("a critic-only gateway serves one full-finetuned critic, without enable_critic")
         expected_slots = 2 if config.enable_critic else 1
         if not config.is_lora and config.n_slots != expected_slots:
             raise ValueError(f"train_mode='full' requires {expected_slots} slots, got n_slots={config.n_slots}")
@@ -140,11 +144,14 @@ class TinkerService:
         if base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
         is_lora, rank, alpha = _resolve_lora_config(self.config, payload.get("lora_config"))
-        role = payload.get("model_role", "policy")
+        # A request that names no role gets the one this gateway serves (a critic-only gateway's is critic).
+        role = payload["model_role"] if "model_role" in payload else self.config.model_role
         if role not in ("policy", "critic"):
             raise UserInputError("model_role must be policy or critic")
-        if role == "critic" and not self.config.enable_critic:
+        if role == "critic" and not (self.config.enable_critic or self.config.model_role == "critic"):
             raise UserInputError("this server does not support critic models")
+        if role == "policy" and self.config.model_role == "critic":
+            raise UserInputError("this gateway serves only a critic; create the policy on the actor's gateway")
         available = self.free_slots
         if self.config.enable_critic:
             available = available & {0 if role == "policy" else 1}
@@ -310,6 +317,8 @@ class TinkerService:
     # -------- sampling plane (promise-based but never queues) --------
 
     def create_sampling_session(self, tenant: str, payload: dict) -> str:
+        if self.config.model_role == "critic":
+            raise UserInputError("this critic-only gateway samples nothing; sample from the actor's gateway")
         base_model = payload.get("base_model")
         model_path = payload.get("model_path")
         if base_model is not None and base_model != self.config.base_model:
@@ -842,6 +851,8 @@ def _no_slot_message(config: GatewayConfig) -> str:
     if not config.is_lora:
         if config.enable_critic:
             return "this full fine-tuning gateway serves one policy and one critic for one tenant"
+        if config.model_role == "critic":
+            return "this critic-only gateway serves one critic at a time"
         return "this full fine-tuning gateway serves one model at a time"
     return f"no free adapter slots (capacity {config.n_slots})"
 

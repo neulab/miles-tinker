@@ -7,6 +7,7 @@ from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.utils.environ import default_fp8_block_scaling_fp32_scales
 from miles.utils.ft_utils.indep_dp import create_tcp_store
 from miles.utils.megatron_args_utils import compute_megatron_world_size_except_dp
+from miles.utils.tinker_args import is_critic_only_server
 from miles.utils.workers.worker_spec import PortInfo, SchedulingSpec, ServeWorkerSpec, WorkerLaunchContext
 
 MASTER_PORT_NAME = "master"
@@ -22,6 +23,16 @@ _indep_dp_stores: list = []
 
 
 def specs_trainer(args) -> list[ServeWorkerSpec]:
+    if is_critic_only_server(args):
+        # A critic-only Tinker gateway trains the critic alone, on the GPUs --critic-num-* give it.
+        return [
+            _compute_spec_trainer(
+                compute_critic_args(args),
+                role="critic",
+                num_nodes=args.critic_num_nodes,
+                num_gpus_per_node=args.critic_num_gpus_per_node,
+            )
+        ]
     specs = [
         _compute_spec_trainer(
             args,

@@ -22,6 +22,7 @@ from miles.utils.arguments import parse_args
 from miles.utils.audit_utils.process_identity import MainProcessIdentity
 from miles.utils.http_utils import init_http_client
 from miles.utils.logging_utils import configure_logger
+from miles.utils.tinker_args import is_critic_only_server
 
 logger = logging.getLogger(__name__)
 
@@ -34,27 +35,33 @@ async def serve(args):
         raise ValueError("--sglang-context-length must be positive")
     configure_logger(args, source=MainProcessIdentity())
 
-    # no RolloutExecutor here; the gateway posts /generate itself
+    # no RolloutExecutor here; the gateway posts /generate itself (a critic-only gateway posts nothing)
     init_http_client(args)
 
     _worker_manager = launch_worker_manager(args)
     object_store.init_instance(args, contribute_segment=False)
 
-    inference_controller = InferenceController(args)
-    await inference_controller.init()
+    # --tinker-model-role critic: one critic trainer, and no engines, policy or sampling. Its client trains
+    # the policy on another gateway; the two need not share GPUs, offloading or training settings.
+    critic_only = is_critic_only_server(args)
 
-    trainer = TrainerController(
-        args=args,
-        role="actor",
-        with_ref=False,
-        with_opd_teacher=False,
-        inference_controller=inference_controller,
-        rollout_executor=None,
-    )
-    await trainer.init()
+    inference_controller = trainer = None
+    if not critic_only:
+        inference_controller = InferenceController(args)
+        await inference_controller.init()
+
+        trainer = TrainerController(
+            args=args,
+            role="actor",
+            with_ref=False,
+            with_opd_teacher=False,
+            inference_controller=inference_controller,
+            rollout_executor=None,
+        )
+        await trainer.init()
 
     critic_trainer = None
-    if args.tinker_enable_critic:
+    if args.tinker_enable_critic or critic_only:
         critic_trainer = TrainerController(
             args=compute_critic_args(args),
             role="critic",
@@ -75,23 +82,28 @@ async def serve(args):
         n_slots=args.multi_lora_n_adapters if train_mode == "lora" else (2 if args.tinker_enable_critic else 1),
         checkpoint_root=checkpoint_root,
         checkpoints_to_keep=args.tinker_checkpoints_to_keep,
+        # a critic-only gateway has no SGLang context; --sglang-context-length still bounds its datums
         max_tokens_per_datum=max_tokens_per_datum,
         lora_alpha=args.lora_alpha if train_mode == "lora" else None,
         lease_timeout_s=args.tinker_lease_timeout_s,
         unit_token_budget=args.tinker_unit_token_budget,
         train_mode=train_mode,
         enable_critic=args.tinker_enable_critic,
+        model_role="critic" if critic_only else "policy",
         retrieve_poll_timeout_s=args.tinker_retrieve_poll_timeout_s,
         sampler_versions_to_keep=args.tinker_sampler_versions_to_keep,
         coalesce_wait_s=args.tinker_coalesce_wait_s,
         max_concurrent_samples=args.tinker_max_concurrent_samples,
     )
-    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-    policy_backend = MilesBackend(args, trainer, router_url, inference_controller=inference_controller)
-    backend = policy_backend
-    if critic_trainer is not None:
-        critic_backend = MilesBackend(args, critic_trainer, router_url, role="critic")
-        backend = FullModelBackend(policy_backend, critic_backend, offload=args.offload_train)
+    if critic_only:
+        backend = MilesBackend(args, critic_trainer, None, role="critic")
+    else:
+        router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+        policy_backend = MilesBackend(args, trainer, router_url, inference_controller=inference_controller)
+        backend = policy_backend
+        if critic_trainer is not None:
+            critic_backend = MilesBackend(args, critic_trainer, router_url, role="critic")
+            backend = FullModelBackend(policy_backend, critic_backend, offload=args.offload_train)
     service = TinkerService(backend, config)
 
     server = uvicorn.Server(

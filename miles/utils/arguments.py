@@ -1890,6 +1890,19 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="Serve a separate critic alongside the policy in full training mode",
             )
             parser.add_argument(
+                "--tinker-model-role",
+                type=str,
+                choices=["policy", "critic"],
+                default="policy",
+                help=(
+                    "The model this Tinker gateway serves in full training mode. 'policy' (default): the policy, "
+                    "with its SGLang engines (and a critic beside it with --tinker-enable-critic). 'critic': a "
+                    "critic-only gateway with no inference engines, router or session server, which trains "
+                    "the critic alone on the GPUs --critic-num-nodes and --critic-num-gpus-per-node give it "
+                    "(default: --actor-num-nodes and --actor-num-gpus-per-node)."
+                ),
+            )
+            parser.add_argument(
                 "--tinker-lease-timeout-s",
                 type=float,
                 default=3600.0,
@@ -2734,6 +2747,21 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
     return add_miles_arguments
 
 
+def _apply_critic_only_gpu_counts(args) -> None:
+    """A critic-only Tinker gateway (--tinker-model-role critic) trains the critic alone, on the GPUs
+    --critic-num-nodes and --critic-num-gpus-per-node give it (default: --actor-num-*).  The trainer's world size,
+    placement group and Megatron topology are all derived from the --actor-num-* fields, so both name the critic's
+    GPUs; this runs right after parsing, before anything derives the world size from them."""
+    if getattr(args, "tinker_model_role", "policy") != "critic":
+        return
+    if args.critic_num_nodes is not None:
+        args.actor_num_nodes = args.critic_num_nodes
+    if args.critic_num_gpus_per_node is not None:
+        args.actor_num_gpus_per_node = args.critic_num_gpus_per_node
+    args.critic_num_nodes = args.actor_num_nodes
+    args.critic_num_gpus_per_node = args.actor_num_gpus_per_node
+
+
 def parse_args(add_custom_arguments=None, entry="train"):
     assert entry in ("train", "serve"), f"unknown entry {entry!r}"
     # Users may call `parse_args` very early, thus we ensure logger is configured here
@@ -2758,6 +2786,7 @@ def parse_args(add_custom_arguments=None, entry="train"):
                 args.indexer_rope_interleave = bool(getattr(hf_config, "indexer_rope_interleave", False))
                 logger.info(f"Setting indexer_rope_interleave: {args.indexer_rope_interleave} into args")
 
+        _apply_critic_only_gpu_counts(args)
         # TODO: unify this .rank and .world_size w/ indep_dp logics
         args.rank = 0
         args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
@@ -2766,6 +2795,7 @@ def parse_args(add_custom_arguments=None, entry="train"):
         from miles.backends.fsdp_utils.arguments import load_fsdp_args
 
         args = load_fsdp_args(extra_args_provider=add_miles_arguments)
+        _apply_critic_only_gpu_counts(args)
         # TODO: unify this .rank and .world_size w/ indep_dp logics
         args.rank = 0  # Primary process rank for wandb initialization
         args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
@@ -3321,6 +3351,11 @@ def miles_validate_args(args):
         )
         args.critic_num_gpus_per_node = args.actor_num_gpus_per_node
         args.critic_num_nodes = args.actor_num_nodes
+    if getattr(args, "tinker_model_role", "policy") == "critic":
+        assert args.entry == "serve", "--tinker-model-role critic is a Tinker gateway (serve entry) mode"
+        # Its GPU counts were set right after parsing (_apply_critic_only_gpu_counts), before the world size.
+        # No inference engines: no rollout GPUs, and no HTTP client for /generate.
+        args.rollout_num_gpus = 0
     if args.critic_load is None:
         args.critic_load = args.load
     if args.critic_lr is None:

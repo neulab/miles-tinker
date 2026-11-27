@@ -35,6 +35,9 @@ class GatewayConfig:
     unit_token_budget: int = 262_144  # packing bound per work unit
     train_mode: str = "lora"  # "lora" | "full"
     enable_critic: bool = False  # full mode: slot 0 policy, slot 1 critic
+    # Full mode without enable_critic: the role of the one model it serves. "critic": a critic-only gateway, whose
+    # slot 0 is a critic and which samples nothing.
+    model_role: ModelRole = "policy"
     retrieve_poll_timeout_s: float = 20.0  # long-poll cap on /retrieve_future (< the SDK's 45 s)
     checkpoints_to_keep: int = 3
     sampler_versions_to_keep: int = 3  # LoRA: adapter versions kept loaded per model

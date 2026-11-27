@@ -115,3 +115,41 @@ def test_full_mode_overrides_in_place_pausing(caplog):
     args = _serve_args(tinker_train_mode="full", multi_lora_n_adapters=0, lora_rank=0, pause_generation_mode="abort")
     validate_tinker_serve_args(args)
     assert args.pause_generation_mode == "abort"
+
+
+def test_critic_only_gateway_accepts_the_recipe():
+    args = _serve_args(tinker_model_role="critic", train_backend="megatron")
+    arguments.validate_tinker_serve_args(args)
+    assert arguments.is_critic_only_server(args)
+    assert not arguments.launches_inference_engines(args), "a critic-only gateway starts no SGLang engines"
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"tinker_enable_critic": True}, "drop --tinker-enable-critic"),
+        ({"tinker_train_mode": "lora", "multi_lora_n_adapters": 2}, "requires --tinker-train-mode full"),
+        ({"train_backend": "fsdp"}, "requires the Megatron backend"),
+        ({"colocate": True}, "starts no inference engines"),
+        ({"offload_train": True}, "drop --offload-train"),
+        ({"indep_dp": True}, "does not support --indep-dp"),
+    ],
+)
+def test_critic_only_gateway_rejects_incompatible_flags(overrides, message):
+    args = _serve_args(**{"tinker_model_role": "critic", "train_backend": "megatron", **overrides})
+    with pytest.raises(AssertionError, match=message):
+        arguments.validate_tinker_serve_args(args)
+
+
+@pytest.mark.parametrize(
+    "overrides, launches",
+    [
+        ({}, True),
+        ({"tinker_model_role": "policy"}, True),
+        ({"tinker_enable_critic": True}, True),
+        ({"tinker_model_role": "critic"}, False),
+        ({"debug_train_only": True}, False),
+    ],
+)
+def test_which_gateways_launch_inference_engines(overrides, launches):
+    assert arguments.launches_inference_engines(Namespace(**{"debug_train_only": False, **overrides})) is launches

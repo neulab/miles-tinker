@@ -112,10 +112,17 @@ def build_app(service: TinkerService) -> FastAPI:
     @app.post("/api/v1/get_server_capabilities")
     @app.get("/api/v1/get_server_capabilities")
     async def get_server_capabilities():
+        critic_only = service.config.model_role == "critic"
         return {
-            "supported_models": [{"model_name": service.config.base_model, "trainable": True, "sampleable": True}],
+            "supported_models": [
+                {"model_name": service.config.base_model, "trainable": True, "sampleable": not critic_only}
+            ],
             "extensions": {
-                "critic": service.config.enable_critic,
+                "critic": service.config.enable_critic or critic_only,
+                # the roles this gateway creates models for: a critic-only gateway serves no policy
+                "model_roles": (
+                    ["critic"] if critic_only else ["policy", "critic"] if service.config.enable_critic else ["policy"]
+                ),
                 "value_loss": "ppo",
                 "critic_ppo_reduction": "weighted_sum",
                 "value_alignment": "before_target",
