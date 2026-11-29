@@ -14,6 +14,7 @@ MODEL_ORG = "Pinaster"
 MODEL_NAME = "GLM-5.2_5layer"
 MODEL_TYPE = "glm5.2-744B-A40B_5layer"
 MEGATRON_MODEL_NAME = f"{MODEL_NAME}-megatron-dsa"
+NVFP4_MODEL_NAME = f"{MODEL_NAME}-NVFP4-w4a16"
 DSA_ARGS = "--megatron-to-hf-mode raw --dsa-impl megatron --dsa-kernel-backend cudnn "
 NUM_GPUS = 8
 ACTOR_NUM_GPUS = 4
@@ -43,6 +44,11 @@ NVFP4_ENV = {
     "NVTE_NVFP4_4OVER6_E4M3_USE_256": "none",
     "NVTE_NVFP4_4OVER6_ERR_MODE": "MSE",
     "NVTE_NVFP4_4OVER6_ERR_USE_FAST_MATH": "1",
+}
+
+# Stochastically round the host FP32 masters into the BF16 weights after each optimizer step.
+BF16_SR_ENV = {
+    "OPEN_TRAINING_BF16_STOCHASTIC_ROUNDING_FLAG": "1",
 }
 
 GLM5_ENV = {
@@ -106,13 +112,12 @@ def prepare():
     U.hf_download_dataset("zhuzilin/dapo-math-17k", data_dir=DATA_DIR)
 
     _validate_glm_checkpoint()
-    U.exec_command_cpu(f"rm -rf {MODEL_DIR}/{MODEL_NAME}-NVFP4 {MODEL_DIR}/{MEGATRON_MODEL_NAME}_torch_dist")
-
-    U.exec_command_gpu(
+    U.exec_command_gpu_once(
         f"python tools/convert_hf_to_nvfp4.py "
         f"--model-dir {MODEL_DIR}/{MODEL_NAME} "
-        f"--save-dir {MODEL_DIR}/{MODEL_NAME}-NVFP4 "
-        f"{_extra_high_precision_layers_hf_args()}"
+        f"--save-dir {MODEL_DIR}/{NVFP4_MODEL_NAME} "
+        f"{_extra_high_precision_layers_hf_args()}",
+        f"{MODEL_DIR}/{NVFP4_MODEL_NAME}",
     )
 
     U.convert_checkpoint(
@@ -135,12 +140,13 @@ def prepare():
 def execute():
     U = command_utils.default_config().create_backend()
     os.environ.update(NVFP4_ENV)
+    os.environ.update(BF16_SR_ENV)
     os.environ.update(GLM5_ENV)
     os.environ.setdefault("RAY_TMPDIR", "/tmp/ray")
     te_precision_config_path = command_utils.encode_pseudo_file(TE_PRECISION_CONFIG)
 
     ckpt_args = (
-        f"--hf-checkpoint {MODEL_DIR}/{MODEL_NAME}-NVFP4/ " f"--ref-load {MODEL_DIR}/{MEGATRON_MODEL_NAME}_torch_dist "
+        f"--hf-checkpoint {MODEL_DIR}/{NVFP4_MODEL_NAME}/ " f"--ref-load {MODEL_DIR}/{MEGATRON_MODEL_NAME}_torch_dist "
     )
 
     rollout_args = (
@@ -160,8 +166,6 @@ def execute():
 
     perf_args = (
         "--tensor-model-parallel-size 1 "
-        # Let the STE propagate gradients to the original expert parameters.
-        "--no-gradient-accumulation-fusion "
         "--pipeline-model-parallel-size 1 "
         f"--context-parallel-size {ACTOR_NUM_GPUS} "
         f"--expert-model-parallel-size {ACTOR_NUM_GPUS} "
@@ -254,7 +258,6 @@ def execute():
         f"--actor-num-gpus-per-node {ACTOR_NUM_GPUS} "
         f"--num-gpus-per-node {NUM_GPUS} "
         f"--rollout-num-gpus {ROLLOUT_NUM_GPUS} "
-        "--use-fault-tolerance "
         "--moe-enable-deepep "
         "--moe-token-dispatcher-type flex "
         # Event logging requests weight checksums that SGLang does not support for NVFP4.
@@ -281,7 +284,7 @@ def execute():
         num_gpus_per_node=NUM_GPUS,
         megatron_model_type=MODEL_TYPE,
         megatron_path=MEGATRON_PATH,
-        extra_env_vars={**NVFP4_ENV, **GLM5_ENV},
+        extra_env_vars={**NVFP4_ENV, **BF16_SR_ENV, **GLM5_ENV},
     )
 
 

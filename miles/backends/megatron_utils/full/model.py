@@ -34,10 +34,12 @@ The Tinker gateway's ``--tinker-train-mode full``: one model (slot 0) trains the
   weights are still those.
 """
 
+import json
 import logging
 from argparse import Namespace
 from collections.abc import Sequence
 from contextlib import nullcontext
+from pathlib import Path
 
 import torch.distributed as dist
 from megatron.core.distributed import DistributedDataParallel as DDP
@@ -56,10 +58,12 @@ from miles.backends.megatron_utils.model import (
     setup_train_iteration_config,
 )
 from miles.backends.megatron_utils.optimizer_utils import reset_optimizer_state
-from miles.backends.training_utils.checkpoint.io import write_checkpoint_dir
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import is_rank0
+from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir, write_adapter_dir
 from miles.backends.training_utils.data.rollout import get_data_iterator
 from miles.backends.training_utils.metrics.log_utils import aggregate_train_losses
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.tinker.core.utils import FULL_CHECKPOINT_META_FILENAME
 from miles.utils.argparse_utils import inplace_modify_args
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
@@ -81,8 +85,15 @@ def _deferred_finalize(*_args, **_kwargs) -> None:
     _state["pending_finalize"] = True
 
 
+def _backend_args(args):
+    return getattr(args, "backend", args)
+
+
 def _check_accumulation_config(args: Namespace) -> None:
-    assert not getattr(args, "overlap_grad_reduce", False) and not getattr(args, "overlap_param_gather", False), (
+    backend = _backend_args(args)
+    assert not getattr(backend, "overlap_grad_reduce", False) and not getattr(
+        backend, "overlap_param_gather", False
+    ), (
         "full fine-tuning accumulates grads across forward_backward calls by deferring finalize_model_grads; "
         "--overlap-grad-reduce / --overlap-param-gather would reduce per call"
     )
@@ -189,21 +200,35 @@ def discard_grads(model: Sequence[DDP], optimizer: MegatronOptimizer) -> None:
     _state["dirty"] = False
 
 
+def _mutable_backend(backend):
+    return backend.mutable() if hasattr(backend, "mutable") else nullcontext()
+
+
 def save_state(
-    args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, path: str, metadata: dict | None = None
-) -> None:
-    """Megatron torch_dist checkpoint (model + optimizer) plus META.json under ``path``; complete on return."""
-
-    def write(checkpoint_dir) -> None:
-        with inplace_modify_args(args, {"save": str(checkpoint_dir), "async_save": False}):
-            save(SAVE_ITERATION, model, optimizer, None)
-
-    write_checkpoint_dir(path, write, metadata=metadata)
+    args: Namespace,
+    model: Sequence[DDP],
+    optimizer: MegatronOptimizer,
+    *,
+    root: str,
+    name: str,
+    tenant_digest: str,
+    parametrization_fields: dict,
+) -> UncommittedAdapterDir:
+    """Megatron torch_dist checkpoint (model + optimizer) + metadata in an uncommitted adapter dir."""
+    backend = _backend_args(args)
+    meta = {"train_mode": "full", **parametrization_fields}
+    with write_adapter_dir(Path(root), name, tenant_digest=tenant_digest) as written:
+        with _mutable_backend(backend), inplace_modify_args(backend, {"save": str(written.path), "async_save": False}):
+            save(args, SAVE_ITERATION, model, optimizer, None)
+        if is_rank0():
+            (written.path / FULL_CHECKPOINT_META_FILENAME).write_text(json.dumps(meta, indent=2))
+    return written
 
 
 def load_state(
     args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, path: str, load_optimizer: bool
 ) -> None:
+    backend = _backend_args(args)
     overrides = {
         "load": path,
         "finetune": False,
@@ -211,13 +236,14 @@ def load_state(
         "no_load_rng": True,
         "ckpt_step": None,
     }
-    with inplace_modify_args(args, overrides):
+    with _mutable_backend(backend), inplace_modify_args(backend, overrides):
         load_checkpoint(
             model,
             optimizer if load_optimizer else None,
             None,
             checkpointing_context={},
             skip_load_to_model_and_opt=False,
+            args=args,
         )
     if not load_optimizer:
         optimizer.reload_model_params()
@@ -232,10 +258,13 @@ def reset_to_base(args: Namespace, model: Sequence[DDP], optimizer: MegatronOpti
     discard_grads(model, optimizer)
     if _state["pristine"]:
         return  # nothing trained or loaded since startup: already the base weights and a fresh optimizer
-    assert _has_loadable_ckpt(args.load), f"cannot reset to base: --load {args.load!r} holds no checkpoint"
-    # weights only; the same args.load/ckpt_step the init load used (HF via bridge, or a Megatron dir)
-    with inplace_modify_args(args, {"finetune": True, "no_load_optim": True, "no_load_rng": True}):
-        load_checkpoint(model, None, None, checkpointing_context={}, skip_load_to_model_and_opt=False)
+    backend = _backend_args(args)
+    assert _has_loadable_ckpt(backend.load), f"cannot reset to base: --load {backend.load!r} holds no checkpoint"
+    # weights only; the same backend.load/ckpt_step the init load used (HF via bridge, or a Megatron dir)
+    with _mutable_backend(backend), inplace_modify_args(
+        backend, {"finetune": True, "no_load_optim": True, "no_load_rng": True}
+    ):
+        load_checkpoint(model, None, None, checkpointing_context={}, skip_load_to_model_and_opt=False, args=args)
     optimizer.reload_model_params()
     _reset_optimizer_state(args, optimizer)
     _state["num_updates"] = 0
@@ -245,10 +274,11 @@ def reset_to_base(args: Namespace, model: Sequence[DDP], optimizer: MegatronOpti
 
 def _reset_optimizer_state(args: Namespace, optimizer: MegatronOptimizer) -> None:
     # refuses offloaded or streamed optimizer state, whose moments live outside what it clears
+    backend = _backend_args(args)
     reset_optimizer_state(
         optimizer,
         stream_optimizer_state_to_disk=args.stream_optimizer_state_to_disk,
-        chunked_optimizer_state_offload=args.chunked_optimizer_state_offload,
+        chunked_optimizer_state_offload=getattr(backend, "chunked_optimizer_state_offload", False),
     )
 
 

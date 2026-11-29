@@ -25,7 +25,7 @@ async def full_service(tmp_path):
 
 
 def _save_payload(model_id: str, seq_id: int, name: str | None = None) -> dict:
-    return {"model_id": model_id, "seq_id": seq_id, "name": name, "overwrite": False}
+    return {"model_id": model_id, "seq_id": seq_id, "name": name, "overwrite": False, "ttl_seconds": None}
 
 
 def test_full_mode_serves_exactly_one_model(tmp_path):
@@ -37,7 +37,7 @@ async def test_create_model_ignores_the_lora_config(full_service):
     model_id = await created_model(full_service)  # the harness asks for rank 8
     record = full_service.models[model_id]
     assert (record.lora_rank, record.lora_alpha) == (0, 0.0)
-    assert full_service.backend.named("load_slot")[0]["ckpt_path"] is None, "a new model starts from the base"
+    assert full_service.backend.named("load_slot")[0]["source"] is None, "a new model starts from the base"
 
     with pytest.raises(UserInputError, match="no free adapter slots"):
         full_service.create_model("tenant", {"base_model": "base", "session_id": record.session_id, "model_seq_id": 2})
@@ -45,8 +45,12 @@ async def test_create_model_ignores_the_lora_config(full_service):
 
 async def test_sampler_saves_sample_the_latest_weights(full_service):
     model_id = await created_model(full_service)
-    first = full_service.submit("tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1})
-    second = full_service.submit("tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 2})
+    first = full_service.submit(
+        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 1, "ttl_seconds": None}
+    )
+    second = full_service.submit(
+        "tenant", "save_weights_for_sampler", {"model_id": model_id, "seq_id": 2, "ttl_seconds": None}
+    )
     first_result = (await await_settled(full_service, "tenant", first)).result
     second_result = (await await_settled(full_service, "tenant", second)).result
     assert first_result["path"] == f"tinker://{model_id}/sampler_weights/1"

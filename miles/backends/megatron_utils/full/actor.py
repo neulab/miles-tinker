@@ -9,7 +9,9 @@ from contextlib import ExitStack
 
 from miles.backends.megatron_utils.actor import MegatronTrainRayActor
 from miles.backends.megatron_utils.full import model as full_model
+from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir
 from miles.backends.training_utils.data.rollout import get_rollout_data
+from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.tracking_utils.structured_log import with_logs
 
@@ -27,11 +29,19 @@ class FullTinkerTrainRayActor(MegatronTrainRayActor):
     def _run_batch(self, batch_id: int, rollout_data_ref: StoreObjectRef, *, forward_only: bool) -> dict:
         self._heartbeat.bump()
         with ExitStack() as stack:
-            rollout_data, store_get_result = get_rollout_data(self.args, rollout_data_ref)
+            rollout_data, store_get_result = get_rollout_data(
+                args=self.args,
+                rollout_data_ref=rollout_data_ref,
+                output_store=self.output_store,
+                train_parallel_config=get_parallel_state().train_parallel_config(supports_precomputed_schedule=True),
+                token_space_processor=self.token_space_processor,
+            )
             stack.enter_context(store_get_result)
-            return full_model.forward_backward(
+            result = full_model.forward_backward(
                 self.args, batch_id, self.model, self.optimizer, rollout_data, forward_only=forward_only
             )
+        self.prof.step(rollout_id=batch_id)
+        return result
 
     @with_logs
     def optim_step(self, adam_params_by_slot: dict[int, dict]) -> dict[int, dict]:
@@ -40,23 +50,34 @@ class FullTinkerTrainRayActor(MegatronTrainRayActor):
         return {slot: full_model.optim_step(self.args, self.model, self.optimizer, adam_params)}
 
     @with_logs
-    def load_slot(
-        self, slot: int, rank: int, alpha: float, ckpt_path: str | None = None, load_optimizer: bool = True
-    ) -> None:
+    def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> dict | None:
         """A new model starts from the base weights; a load_state restores a full checkpoint. rank/alpha unused."""
         self._heartbeat.bump()
-        if ckpt_path is None:
+        if source is None:
             full_model.reset_to_base(self.args, self.model, self.optimizer)
         else:
-            full_model.load_state(self.args, self.model, self.optimizer, ckpt_path, load_optimizer)
+            full_model.load_state(self.args, self.model, self.optimizer, source["path"], source["load_optimizer"])
+        return None
 
     @with_logs
-    def save_slot(self, slot: int, path: str, metadata: dict | None = None) -> None:
+    def save_slot(
+        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+    ) -> UncommittedAdapterDir:
         self._heartbeat.bump()
-        full_model.save_state(self.args, self.model, self.optimizer, path, metadata=metadata)
+        return full_model.save_state(
+            self.args,
+            self.model,
+            self.optimizer,
+            root=root,
+            name=name,
+            tenant_digest=tenant_digest,
+            parametrization_fields=parametrization_fields,
+        )
 
     @with_logs
-    def export_slot(self, slot: int, rank: int, alpha: float, path: str, metadata: dict | None = None) -> None:
+    def export_slot(
+        self, slot: int, root: str, name: str, tenant_digest: str, parametrization_fields: dict
+    ) -> UncommittedAdapterDir:
         raise NotImplementedError("full fine-tuning publishes sampler weights with update_weights, not export_slot")
 
     @with_logs
