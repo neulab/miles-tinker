@@ -46,11 +46,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
     rollout_num_gpus: int = 8
     rollout_num_gpus_per_engine: int = 1
 
-    # TorchTitan parallelism and training knobs.
+    # TorchTitan parallelism and training knobs (128K context by default; SGLang
+    # adds a 6-token margin so 131066 -> 131072, matching Muse-Glimmer-30B).
     ep: int = 8
     cp: int = 1
-    context_len: int = 65536
-    max_tokens_per_gpu: int = 65536
+    context_len: int = 131066
+    max_tokens_per_gpu: int = 131067
     max_tokens_per_datum: int | None = None
     unit_token_budget: int | None = None
     row_norm_projection: bool = True
@@ -84,9 +85,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.checkpoint_root is None:
             self.checkpoint_root = f"{self.output_dir}/tinker/{self.run_id}"
         if self.max_tokens_per_datum is None:
-            self.max_tokens_per_datum = self.context_len
+            self.max_tokens_per_datum = self.context_len + 1
         if self.unit_token_budget is None:
-            self.unit_token_budget = self.max_tokens_per_datum * 8
+            self.unit_token_budget = self.max_tokens_per_datum * 10
 
 
 @app.command()
@@ -113,14 +114,16 @@ def serve(args: ScriptArgs):
         f"port={args.tinker_port}, checkpoints={args.checkpoint_root}"
     )
 
-    # SGLang refuses the final 6 positions of its context to prompts.
+    # SGLang refuses the final 6 positions of its context to prompts (131066 + 6 = 131072),
+    # and TorchTitan requires --seq-length to be a multiple of 128 and >= max_tokens_per_gpu.
     sglang_ctx = args.context_len + 6
+    titan_seq_len = ((max(sglang_ctx, args.max_tokens_per_gpu) + 127) // 128) * 128
 
     train_backend_args = (
         "--train-backend torchtitan "
         "--titan-model-name inkling2 "
         "--titan-model-flavor looped "
-        f"--seq-length {args.context_len} "
+        f"--seq-length {titan_seq_len} "
         f"--expert-model-parallel-size {args.ep} "
         f"--context-parallel-size {args.cp} "
         "--use-dynamic-batch-size "
