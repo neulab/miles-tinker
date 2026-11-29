@@ -719,7 +719,7 @@ def test_dispatch_through_get_log_probs_and_entropy_hidden_rows():
 def test_dispatch_inactive_uses_the_standard_path(monkeypatch):
     seen = []
 
-    def fake_compute_log_probs(logits, tokens, _tp_group, *, sampling_mask=None):
+    def fake_compute_log_probs(logits, tokens, _tp_group, *, sampling_mask=None, **_kwargs):
         seen.append(logits.shape)
         return torch.zeros((tokens.size(0), 1))
 

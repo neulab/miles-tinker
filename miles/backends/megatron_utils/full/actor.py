@@ -38,7 +38,13 @@ class FullTinkerTrainRayActor(MegatronTrainRayActor):
             )
             stack.enter_context(store_get_result)
             result = full_model.forward_backward(
-                self.args, batch_id, self.model, self.optimizer, rollout_data, forward_only=forward_only
+                self.args,
+                batch_id,
+                self.model,
+                self.optimizer,
+                rollout_data,
+                forward_only=forward_only,
+                output_store=self.output_store,
             )
         self.prof.step(rollout_id=batch_id)
         return result

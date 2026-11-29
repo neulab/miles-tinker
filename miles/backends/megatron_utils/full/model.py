@@ -45,9 +45,10 @@ import torch.distributed as dist
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.optimizer import MegatronOptimizer
 
-from miles.backends.megatron_utils import tinker_perf
+from miles.backends.megatron_utils import tinker_mtp, tinker_perf
 from miles.backends.megatron_utils.adam_params import apply_adam_params, set_clip_grad, should_veto_step
 from miles.backends.megatron_utils.checkpoint import load_checkpoint
+from miles.backends.megatron_utils.cp_model_config import _chunk_config, check_per_token_loss_flag
 from miles.backends.megatron_utils.lora.optimizer import reset_grad_metadata_keep_grads
 from miles.backends.megatron_utils.model import (
     _has_loadable_ckpt,
@@ -61,8 +62,11 @@ from miles.backends.megatron_utils.optimizer_utils import reset_optimizer_state
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import is_rank0
 from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir, write_adapter_dir
 from miles.backends.training_utils.data.rollout import get_data_iterator
+from miles.backends.training_utils.loss.hub import fused_lm_head
 from miles.backends.training_utils.metrics.log_utils import aggregate_train_losses
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.backends.training_utils.replay import routing_replay
+from miles.backends.training_utils.tinker_numerics import finite_per_datum_reports
 from miles.tinker.core.utils import FULL_CHECKPOINT_META_FILENAME
 from miles.utils.argparse_utils import inplace_modify_args
 from miles.utils.distributed_utils import get_gloo_group
@@ -107,8 +111,11 @@ def forward_backward(
     rollout_data: RolloutBatch,
     *,
     forward_only: bool = False,
+    output_store=None,
 ) -> dict:
     _check_accumulation_config(args)
+    for chunk in model:
+        check_per_token_loss_flag(_chunk_config(chunk), args)
     data_iterator, num_microbatches = get_data_iterator(args, model, rollout_data)
     assert len(num_microbatches) == 1, "a work unit is a single forward/backward pass"
 
@@ -124,9 +131,23 @@ def forward_backward(
         config.finalize_model_grads_func = _deferred_finalize
         reset_grad_metadata_keep_grads(model)
 
+    use_r3 = routing_replay.uses_rollout_replay(args) and "rollout_routed_experts" in rollout_data
+    if use_r3:
+        routing_replay.attach(args, data_iterator, num_microbatches, rollout_data, output_store=output_store)
+        replay_ctx = routing_replay.stage(
+            routing_replay.REPLAY_FORWARD if forward_only else routing_replay.REPLAY_BACKWARD
+        )
+    else:
+        replay_ctx = nullcontext()
+
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=batch_id)
     try:
-        with timer(tinker_perf.ACTOR_TRAIN_TIMER) if not forward_only else nullcontext():
+        with (
+            timer(tinker_perf.ACTOR_TRAIN_TIMER) if not forward_only else nullcontext(),
+            replay_ctx,
+            fused_lm_head.maybe_activate(args, model),
+            tinker_mtp.loss_context(getattr(args, "enable_mtp_training", False) and not forward_only),
+        ):
             losses_reduced = run_forward_backward_pass(
                 args,
                 dumper_phase_util,
@@ -141,7 +162,16 @@ def forward_backward(
             # partially accumulated grads: the next optim_step discards the window
             _state["dirty"] = True
         raise
+    finally:
+        if use_r3:
+            routing_replay.reset()
+
     per_datum_outputs = [output for microbatch in losses_reduced for output in microbatch["per_datum"]]
+    per_datum_outputs, nonfinite_diagnostics = finite_per_datum_reports(per_datum_outputs)
+    if nonfinite_diagnostics:
+        logger.warning(f"forward_backward(batch_id={batch_id}): non-finite per-datum reports: {nonfinite_diagnostics}")
+        if not forward_only:
+            _state["dirty"] = True
     dumper_phase_util.finalize(model)
     if not forward_only:
         tinker_perf.note_unit(Timer().seq_lens)

@@ -250,11 +250,24 @@ def decode_sample_request(payload: dict) -> dict:
 
 def forward_backward_metrics(outputs: list[dict]) -> dict[str, float]:
     """Request-level metrics in the SDK's ``name:reduction`` form."""
-    return {
+    metrics: dict[str, float] = {
         "loss:sum": float(sum(output["loss"] for output in outputs)),
         "num_tokens:sum": float(sum(len(output["logprobs"]) for output in outputs)),
         "num_datums:sum": float(len(outputs)),
     }
+    nonfinite_loss = sum(int(output.get("nonfinite_loss", 0)) for output in outputs)
+    nonfinite_logprobs = sum(int(output.get("nonfinite_logprobs", 0)) for output in outputs)
+    if nonfinite_loss:
+        metrics["nonfinite_loss:sum"] = float(nonfinite_loss)
+    if nonfinite_logprobs:
+        metrics["nonfinite_logprobs:sum"] = float(nonfinite_logprobs)
+    extra_sums: dict[str, float] = {}
+    for output in outputs:
+        for key, value in (output.get("metrics") or {}).items():
+            extra_sums[key] = extra_sums.get(key, 0.0) + float(value)
+    for key, value in extra_sums.items():
+        metrics[key] = value
+    return metrics
 
 
 def render_result(result: dict) -> dict:

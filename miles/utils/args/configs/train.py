@@ -186,6 +186,28 @@ class TrainConfig(BaseConfig):
         ),
     ] = "torch"
     log_probs_chunk_size: A[int, Arg(help="Chunk size to compute log probs to save memory")] = -1
+    freeze_vision_model: A[
+        bool,
+        Arg(
+            help=(
+                "Under --megatron-to-hf-mode bridge, freeze the vision tower and its projection of a "
+                "vision-language checkpoint so text-only RL does not keep them in DDP/optimizer buffers."
+            )
+        ),
+    ] = False
+    fused_lm_head_logprobs: A[
+        bool,
+        Arg(
+            help=(
+                "Compute target/selected logprobs with the fused chunked lm head (fp32 logits per chunk with "
+                "head output-transform support, never materializing [T, V])."
+            )
+        ),
+    ] = False
+    fused_lm_head_chunk_size: A[
+        int,
+        Arg(help="Rows per chunk of --fused-lm-head-logprobs (default: 1024)"),
+    ] = 1024
     indep_dp: A[
         bool,
         Arg(

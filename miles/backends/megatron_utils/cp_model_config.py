@@ -40,6 +40,10 @@ _QWEN_VL_MODEL_MODULE_SUFFIX = "modelling_qwen3_vl.model"
 _MEGATRON_DEFAULT_CP_COMM_TYPE = ("p2p",)
 
 
+def _backend(args):
+    return getattr(args, "backend", None) or args
+
+
 def apply_context_parallel_modes(provider, args: argparse.Namespace) -> None:
     """At ``--context-parallel-size`` > 1, copy the CP execution modes onto a bridge provider.
 
@@ -50,15 +54,16 @@ def apply_context_parallel_modes(provider, args: argparse.Namespace) -> None:
       given; unset, the provider keeps its own (Megatron's TransformerConfig default, chunkwise).
 
     At CP=1 neither mode applies and the provider is left as built."""
-    cp_size = getattr(args, "context_parallel_size", 1)
+    backend = _backend(args)
+    cp_size = getattr(backend, "context_parallel_size", 1)
     if cp_size <= 1:
         return
-    cp_comm_type = getattr(args, "cp_comm_type", None)
+    cp_comm_type = getattr(backend, "cp_comm_type", None)
     if cp_comm_type is not None:
         requested = tuple(cp_comm_type) if isinstance(cp_comm_type, (list, tuple)) else (cp_comm_type,)
         if getattr(provider, "cp_comm_type", None) is None or requested != _MEGATRON_DEFAULT_CP_COMM_TYPE:
             provider.cp_comm_type = requested[0] if len(requested) == 1 else list(requested)
-    linear_cp_mode = getattr(args, "linear_cp_mode", None)
+    linear_cp_mode = getattr(backend, "linear_cp_mode", None)
     if linear_cp_mode is not None:
         if not hasattr(provider, "linear_cp_mode"):
             raise ValueError(
@@ -76,7 +81,7 @@ def restore_per_token_loss(model, args: argparse.Namespace) -> int:
     """Set ``calculate_per_token_loss`` back to the args value on every config of a built model,
     and on the copy MoE routers cache at construction (``router.calculate_per_token_loss``).
     Returns the number of values changed."""
-    wanted = bool(args.calculate_per_token_loss)
+    wanted = bool(getattr(_backend(args), "calculate_per_token_loss", False))
     changed = 0
     seen: set[int] = set()
     for module in model.modules() if hasattr(model, "modules") else [model]:
@@ -97,7 +102,8 @@ def check_qwen_vl_mrope_patch(model, args: argparse.Namespace) -> None:
     miles' patch (``miles_plugins/models/qwen3_vl.py``) gives its MRoPE rank-local positions. The
     patch installs best-effort at import (a warning on failure); make its absence fatal here. Each
     forward on a pre-sharded row then checks that the patch built and handed over the positions."""
-    if args.context_parallel_size <= 1:
+    cp_size = getattr(_backend(args), "context_parallel_size", 1)
+    if cp_size <= 1:
         return
     bridge_classes = [cls for cls in type(model).__mro__ if cls.__module__.endswith(_QWEN_VL_MODEL_MODULE_SUFFIX)]
     if not bridge_classes:
@@ -106,7 +112,7 @@ def check_qwen_vl_mrope_patch(model, args: argparse.Namespace) -> None:
 
     if not is_packed_mrope_patch_installed(bridge_classes[0]):
         raise RuntimeError(
-            f"{type(model).__name__} at --context-parallel-size {args.context_parallel_size} needs miles' packed "
+            f"{type(model).__name__} at --context-parallel-size {cp_size} needs miles' packed "
             "MRoPE patch (miles_plugins.models.qwen3_vl.install_qwen3_vl_packed_mrope_patch), which is not "
             "installed: look for 'THD packed mRoPE patch not applied' in the trainer log"
         )
@@ -116,9 +122,10 @@ def check_per_token_loss_flag(config, args: argparse.Namespace) -> None:
     """The model config Megatron's DDP, schedule and finalize read agrees with the args miles'
     loss scaling reads. Cheap: the schedule re-reads the config on every step, so callers that
     run a step re-check it (``full/executor.forward_backward``)."""
-    assert bool(config.calculate_per_token_loss) == bool(args.calculate_per_token_loss), (
+    wanted = bool(getattr(_backend(args), "calculate_per_token_loss", False))
+    assert bool(config.calculate_per_token_loss) == wanted, (
         f"model config calculate_per_token_loss={config.calculate_per_token_loss} disagrees with "
-        f"--calculate-per-token-loss={args.calculate_per_token_loss}: Megatron's DDP and schedule would scale "
+        f"--calculate-per-token-loss={wanted}: Megatron's DDP and schedule would scale "
         "the gradients differently from miles' loss"
     )
 

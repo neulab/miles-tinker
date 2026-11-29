@@ -174,6 +174,17 @@ def setup_model_and_optimizer(
     assert isinstance(args, TrainerConfig)
     assert not args.backend.moe_use_upcycling
 
+    from miles.backends.megatron_utils.cp_model_config import check_loss_scaling_invariants
+    from miles.utils.replay_base import all_replay_managers
+
+    for manager in all_replay_managers:
+        if manager.replays:
+            logger.warning(
+                f"R3 registration ({role}): dropping {len(manager.replays)} {manager.name} replays left by an "
+                "earlier model build in this process"
+            )
+        manager.reset_registrations()
+
     lora_attached = is_multi_lora_enabled(args) or (is_lora_enabled(args) and role == "actor")
     # Multi-LoRA and single-LoRA (actor, bridge) both build via the bridge helper,
     # which picks the adapter type internally.
@@ -188,8 +199,16 @@ def setup_model_and_optimizer(
                 patch_param_grad_buffer_for_colocate_mode_lora()
         with args.backend.mutable():
             model = get_model(provider_func, ModelType.encoder_or_decoder)
+        check_loss_scaling_invariants(model, args)
     for model_chunk in model:
         model_chunk.lora_attached = lora_attached
+
+    for manager in all_replay_managers:
+        kept, dropped = manager.prune_to_model(model)
+        if dropped:
+            logger.info(
+                f"R3 registration ({role}): pruned {dropped} discarded {manager.name} replay(s), {kept} live"
+            )
 
     if args.debug_disable_optimizer:
         if is_first_replica_megatron_main_rank():
@@ -530,11 +549,12 @@ def run_forward_backward_pass(
             assert adapter_slots is not None, "a multi-LoRA micro-batch is routed by the model's AdapterSlots"
             adapter_slots.route_tokens(batch["adapter_token_counts"])
 
-        from miles.utils.replay_base import all_replay_managers
+        from miles.utils.replay_base import REPLAY_STAGES, all_replay_managers
 
         old_stages = [m.stage for m in all_replay_managers]
         for m in all_replay_managers:
-            m.stage = "replay_forward"
+            if m.stage in REPLAY_STAGES:
+                m.stage = "replay_forward"
 
         lm_head_kwargs, lm_head = lm_head_forward_kwargs(args, model_chunks)
         if return_schedule_plan:
@@ -550,6 +570,11 @@ def run_forward_backward_pass(
                 loss_mask=batch["input_loss_masks"],
             )
         else:
+            mtp_loss_mask = batch["input_loss_masks"]
+            if getattr(args, "enable_mtp_training", False) and batch.get("loss_fn") is not None:
+                from miles.backends.megatron_utils.tinker_mtp import target_mask
+
+                mtp_loss_mask = target_mask(batch, qkv_format=args.qkv_format)
             forward_kwargs = {
                 "input_ids": batch["tokens"],
                 "position_ids": batch.get("position_ids"),
@@ -558,7 +583,7 @@ def run_forward_backward_pass(
                 "packed_seq_params": get_packed_seq_params(batch, args),
                 # Aligned with input_ids. With labels=None, Megatron derives the MTP labels
                 # from input_ids and shifts this mask itself; without MTP it never reads it.
-                "loss_mask": batch["input_loss_masks"],
+                "loss_mask": mtp_loss_mask,
                 **(filter_keys(batch, ["witness_ids"]) if args.enable_witness else {}),
             }
 

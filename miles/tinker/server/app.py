@@ -80,7 +80,11 @@ def build_app(service: TinkerService) -> FastAPI:
         return JSONResponse(status_code=404, content={"error": str(error)})
 
     @app.get("/api/v1/healthz")
+    @app.get("/health")
     async def healthz():
+        problem = service.health_problem()
+        if problem is not None:
+            return JSONResponse(status_code=503, content={"status": "unhealthy", "error": problem})
         return {"status": "ok"}
 
     @app.post("/api/v1/client/config")

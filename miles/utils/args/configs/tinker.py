@@ -44,3 +44,70 @@ class TinkerConfig(BaseConfig):
         float,
         Arg(help="Cap on the total coalesce wait for one batch, however many chunks keep arriving"),
     ] = 2.0
+    tinker_retrieve_poll_timeout_s: A[
+        float,
+        Arg(help="Long-poll cap on /retrieve_future in seconds; keep below the SDK's 45 s (default: 30)"),
+    ] = 30.0
+    tinker_unit_token_budget: A[
+        int,
+        Arg(help="Maximum tokens the scheduler packs into one training work unit (default: 262144)"),
+    ] = 262_144
+    tinker_max_tokens_per_datum: A[
+        int,
+        Arg(help="Maximum tokens (model_input + target) of one Datum; longer rows are rejected (default: 32768)"),
+    ] = 32768
+    tinker_max_tokens_per_request: A[
+        int,
+        Arg(help="Maximum total tokens of one forward/forward_backward request (default: 4000000)"),
+    ] = 4_000_000
+    tinker_sampler_versions_to_keep: A[
+        int,
+        Arg(help="LoRA: sampler adapter versions kept loaded on the engines per model (default: 3)"),
+    ] = 3
+    tinker_routing_replay_policy: A[
+        str,
+        Arg(
+            choices=["strict", "natural"],
+            help=(
+                "With --use-rollout-routing-replay: a datum without cached routing fails the request "
+                "('strict') or trains through the live router with a logged metric ('natural', default)"
+            ),
+        ),
+    ] = "natural"
+    tinker_routing_capture_mode: A[
+        str,
+        Arg(
+            choices=["auto", "full", "incremental"],
+            help=(
+                "R3 capture: auto returns full routing for retract-mode engines and incremental routing otherwise."
+            ),
+        ),
+    ] = "auto"
+    tinker_routing_cache_max_bytes: A[
+        int,
+        Arg(help="Byte cap of the gateway's rollout routing cache; unpinned leaves are evicted LRU (default: 128 GiB)"),
+    ] = 137_438_953_472
+    tinker_routing_cache_ttl_s: A[
+        float,
+        Arg(help="Seconds a cached rollout routing survives after capture (default: 21600)"),
+    ] = 21600.0
+    tinker_routing_prefix_stride: A[
+        int,
+        Arg(help="Token stride of the routing cache's prefix-hash index (default: 256)"),
+    ] = 256
+    tinker_r3_check: A[
+        bool,
+        Arg(help="Enable routing_replay_manager.enable_check_replay_result on the gateway's trainer"),
+    ] = False
+    tinker_topk_cache_max_bytes: A[
+        int,
+        Arg(help="Byte cap of the gateway's rollout top-K logprob cache for score_centering (default: 32 GiB)"),
+    ] = 34_359_738_368
+    tinker_topk_cache_ttl_s: A[
+        float,
+        Arg(help="Seconds a cached rollout top-K entry survives after capture (default: 21600)"),
+    ] = 21600.0
+    tinker_topk_prefix_stride: A[
+        int,
+        Arg(help="Token stride of the top-K cache's prefix-hash index (default: 256)"),
+    ] = 256

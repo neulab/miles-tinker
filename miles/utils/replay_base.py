@@ -123,6 +123,28 @@ class BaseReplayManager:
         self.replays.append(replay)
         return replay
 
+    def reset_registrations(self) -> None:
+        """Drop registered routers before building a new model in the same process."""
+        self.clear_all()
+        self.replays.clear()
+        self.current = None
+
+    def prune_to_model(self, model_chunks) -> tuple[int, int]:
+        """Keep only Replay instances still referenced by a module in ``model_chunks``."""
+        live_ids: set[int] = set()
+        for chunk in model_chunks:
+            if not hasattr(chunk, "modules"):
+                continue
+            for module in chunk.modules():
+                for val in vars(module).values():
+                    if isinstance(val, Replay):
+                        live_ids.add(id(val))
+        if not live_ids:
+            return len(self.replays), 0
+        before = len(self.replays)
+        self.replays = [r for r in self.replays if id(r) in live_ids]
+        return len(self.replays), before - len(self.replays)
+
     def set_current(self, replay: Replay):
         self.current = replay
 
@@ -346,6 +368,7 @@ class IndexerReplayManager(BaseReplayManager):
     replay_indices_are_token_positions = True
 
 
+REPLAY_STAGES = ("replay_forward", "replay_backward")
 routing_replay_manager = RoutingReplayManager()
 indexer_replay_manager = IndexerReplayManager()
 all_replay_managers = [routing_replay_manager, indexer_replay_manager]
