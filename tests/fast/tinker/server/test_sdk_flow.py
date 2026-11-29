@@ -136,7 +136,8 @@ def test_the_sdk_training_loop(gateway, sdk):
     state = training.save_state(name="ckpt").result()
     resumed = sdk.create_training_client_from_state_with_optimizer(state.path)
     assert resumed.get_info().lora_rank == 8
-    assert gateway.service.backend.named("load_slot")[-1]["load_optimizer"] is True
-    assert gateway.service.backend.named("load_slot")[-1]["ckpt_path"].endswith("/weights/ckpt")
+    load_source = gateway.service.backend.named("load_slot")[-1]["source"]
+    assert load_source["load_optimizer"] is True
+    assert "/weights/" in load_source["path"] and os.path.isdir(load_source["path"])
 
     assert gateway.service.backend.named("export_slot"), "sampler saves export the adapter for the engines"

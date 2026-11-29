@@ -17,6 +17,7 @@ from miles.tinker.server.encoding import (
     render_result,
     validate_create_model,
     validate_create_sampling_session,
+    validate_load_weights_create,
     validate_sdk_version,
 )
 from miles.tinker.server.proto_codec import (
@@ -172,7 +173,12 @@ def build_app(service: TinkerService) -> FastAPI:
 
         def _command_handler(route_op: str):
             async def command(request: Request):
-                op, payload = decode_command(route_op, await request.json())
+                raw_payload = await request.json()
+                if route_op == "load_state" and raw_payload.get("model_id") is None:
+                    validate_load_weights_create(raw_payload)
+                    request_id, model_id = service.create_model_from_weights(_tenant(request), raw_payload)
+                    return {"request_id": request_id, "model_id": model_id}
+                op, payload = decode_command(route_op, raw_payload)
                 request_id = service.submit(_tenant(request), op, payload)
                 return {"request_id": request_id, "model_id": payload["model_id"]}
 

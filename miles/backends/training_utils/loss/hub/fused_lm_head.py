@@ -351,6 +351,196 @@ def vocab_parallel_fused_linear_logprobs(
     )
 
 
+def _chunk_selected_logprob_statistics(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    token_ids: torch.Tensor,
+    *,
+    temperature: float,
+    tp_group: Any | None,
+    vocab_start: int,
+    vocab_size: int,
+    need_selected: bool,
+    transform: LogitTransform = IDENTITY,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | float | None]:
+    """Chunked vocab-parallel softmax stats for multi-candidate selection ``[C, M]`` (``-1`` padded)."""
+    scaled_logits = _mm_fp32(hidden, weight.t())
+    slope = None if transform.is_identity else _transform_logits_(scaled_logits, transform, with_slope=not need_selected)
+    if temperature != 1.0:
+        scaled_logits.div_(temperature)
+
+    local_vocab = weight.shape[0]
+    if vocab_start + local_vocab > vocab_size:
+        padded = torch.arange(local_vocab, device=hidden.device) + vocab_start >= vocab_size
+        scaled_logits.masked_fill_(padded, -torch.inf)
+
+    global_max = scaled_logits.amax(dim=-1, keepdim=True)
+    _all_reduce_(global_max, dist.ReduceOp.MAX, tp_group)
+    shifted_logits = scaled_logits.sub_(global_max)
+
+    selected = None
+    valid = None
+    if need_selected:
+        valid = token_ids >= 0
+        local_ids = token_ids - vocab_start
+        is_local = valid & (local_ids >= 0) & (local_ids < local_vocab)
+        safe_ids = local_ids.clamp(0, local_vocab - 1)
+        selected = torch.where(is_local, shifted_logits.gather(-1, safe_ids), 0.0)
+
+    probabilities = shifted_logits.exp_()
+    sum_exp = probabilities.sum(dim=-1, keepdim=True)
+
+    if need_selected:
+        global_stats = torch.cat((sum_exp, selected), dim=-1)
+        _all_reduce_(global_stats, dist.ReduceOp.SUM, tp_group)
+        sum_exp = global_stats[:, :1]
+        selected = global_stats[:, 1:]
+        log_probs = torch.where(valid, selected - sum_exp.log(), 0.0)
+        return None, log_probs, None
+
+    _all_reduce_(sum_exp, dist.ReduceOp.SUM, tp_group)
+    probabilities.div_(sum_exp)
+    return probabilities, None, slope
+
+
+class _VocabParallelFusedLinearSelectedLogprobs(torch.autograd.Function):
+    """Chunked vocab-parallel selected log-probs ``[R, M]`` without materializing ``[R, V]`` logits."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        token_ids: torch.Tensor,
+        temperature: float,
+        tp_group: Any | None,
+        vocab_size: int,
+        chunk_size: int,
+        transform: LogitTransform,
+    ) -> torch.Tensor:
+        _, tp_rank = _tp_world_size_and_rank(tp_group)
+        vocab_start = tp_rank * weight.shape[0]
+        output = torch.empty(token_ids.shape, dtype=torch.float32, device=hidden_states.device)
+        for start in range(0, hidden_states.shape[0], chunk_size):
+            stop = min(start + chunk_size, hidden_states.shape[0])
+            _, chunk_logprobs, _ = _chunk_selected_logprob_statistics(
+                _lm_head_compute_input(hidden_states[start:stop], weight),
+                weight,
+                token_ids[start:stop],
+                temperature=temperature,
+                tp_group=tp_group,
+                vocab_start=vocab_start,
+                vocab_size=vocab_size,
+                need_selected=True,
+                transform=transform,
+            )
+            output[start:stop] = chunk_logprobs
+
+        ctx.save_for_backward(hidden_states, weight, token_ids)
+        ctx.weight_param = weight
+        ctx.main_grad = _ddp_main_grad(weight)
+        ctx.temperature = temperature
+        ctx.tp_group = tp_group
+        ctx.vocab_start = vocab_start
+        ctx.vocab_size = vocab_size
+        ctx.chunk_size = chunk_size
+        ctx.transform = transform
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[Any, ...]:
+        hidden_states, weight, token_ids = ctx.saved_tensors
+        grad_output_fp32 = grad_output.float()
+        hidden_grad = torch.empty_like(hidden_states) if ctx.needs_input_grad[0] else None
+        weight_grad = torch.zeros_like(weight, dtype=torch.float32) if ctx.needs_input_grad[1] else None
+        local_vocab = weight.shape[0]
+
+        for start in range(0, hidden_states.shape[0], ctx.chunk_size):
+            stop = min(start + ctx.chunk_size, hidden_states.shape[0])
+            hidden_chunk = hidden_states[start:stop]
+            compute_hidden_chunk = _lm_head_compute_input(hidden_chunk, weight)
+            ids_chunk = token_ids[start:stop]
+            probabilities, _, slope = _chunk_selected_logprob_statistics(
+                compute_hidden_chunk,
+                weight,
+                ids_chunk,
+                temperature=ctx.temperature,
+                tp_group=ctx.tp_group,
+                vocab_start=ctx.vocab_start,
+                vocab_size=ctx.vocab_size,
+                need_selected=False,
+                transform=ctx.transform,
+            )
+
+            valid = ids_chunk >= 0
+            grad = grad_output_fp32[start:stop].masked_fill(~valid, 0.0)
+            local_ids = ids_chunk - ctx.vocab_start
+            is_local = valid & (local_ids >= 0) & (local_ids < local_vocab)
+            safe_ids = local_ids.clamp(0, local_vocab - 1)
+            probabilities.mul_(-grad.sum(dim=-1, keepdim=True))
+            probabilities.scatter_add_(-1, safe_ids, grad.masked_fill(~is_local, 0.0))
+            if ctx.temperature != 1.0:
+                probabilities.div_(ctx.temperature)
+            if slope is not None:
+                probabilities.mul_(slope)
+                del slope
+
+            logits_grad = probabilities.to(weight.dtype)
+            if hidden_grad is not None:
+                hidden_grad[start:stop] = _mm_fp32(logits_grad, weight).to(hidden_chunk.dtype)
+            if weight_grad is not None:
+                weight_grad.add_(_mm_fp32(logits_grad.t(), compute_hidden_chunk))
+
+        return hidden_grad, _finish_weight_grad(ctx, weight_grad), None, None, None, None, None, None
+
+
+def vocab_parallel_fused_linear_selected_logprobs(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    token_ids: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    tp_group: Any | None = None,
+    vocab_size: int | None = None,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    transform: LogitTransform = IDENTITY,
+) -> torch.Tensor:
+    """Project and select ``[R, M]`` global candidate log-probs (``-1`` padded) without ``[R, V]`` logits."""
+    if hidden_states.ndim != 2 or token_ids.ndim != 2 or hidden_states.shape[0] != token_ids.shape[0]:
+        raise ValueError(
+            f"expected hidden_states [R, H] and token_ids [R, M], got {tuple(hidden_states.shape)} and {tuple(token_ids.shape)}"
+        )
+    if hidden_states.shape[-1] != weight.shape[-1]:
+        raise ValueError(f"hidden size {hidden_states.shape[-1]} does not match weight {weight.shape[-1]}")
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    if temperature <= 0:
+        raise ValueError(f"temperature must be positive, got {temperature}")
+    if token_ids.dtype != torch.long:
+        token_ids = token_ids.long()
+    tp_size, _ = _tp_world_size_and_rank(tp_group)
+    full_vocab = weight.shape[0] * tp_size
+    resolved_vocab_size = full_vocab if vocab_size is None else int(vocab_size)
+    if not 0 < resolved_vocab_size <= full_vocab:
+        raise ValueError(f"vocab_size={resolved_vocab_size} outside (0, {full_vocab}]")
+    if ((token_ids < -1) | (token_ids >= resolved_vocab_size)).any():
+        raise ValueError(f"token_ids outside [-1, {resolved_vocab_size})")
+    if hidden_states.shape[0] == 0:
+        return (hidden_states.sum(dim=-1, keepdim=True, dtype=torch.float32) + weight[:0].sum(dtype=torch.float32)).expand_as(
+            token_ids
+        )
+    return _VocabParallelFusedLinearSelectedLogprobs.apply(
+        hidden_states,
+        weight,
+        token_ids,
+        float(temperature),
+        tp_group,
+        resolved_vocab_size,
+        int(chunk_size),
+        transform,
+    )
+
+
 def vocab_parallel_fused_linear_cross_entropy(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -633,5 +823,32 @@ def target_logprobs(
         temperature=temperature,
         tp_group=tp_group,
         chunk_size=chunk_size,
+        transform=state.transform,
+    )
+
+
+def selected_logprobs(
+    hidden: torch.Tensor,
+    token_ids: torch.Tensor,
+    tp_group: Any | None,
+    *,
+    vocab_size: int | None = None,
+    temperature: float = 1.0,
+    chunk_size: int | None = None,
+) -> torch.Tensor:
+    """fp32 ``[R, M]`` selected log-probs for ``token_ids`` (``-1`` padded) from the active fused lm head."""
+    state = _ACTIVE.get()
+    if state is None:
+        raise RuntimeError("selected_logprobs needs an active fused lm head (activate/maybe_activate)")
+    if state.active_weight is None:
+        raise RuntimeError("the fused lm head is active but the output layer has not run yet")
+    return vocab_parallel_fused_linear_selected_logprobs(
+        hidden,
+        state.active_weight,
+        token_ids,
+        temperature=temperature,
+        tp_group=tp_group,
+        vocab_size=vocab_size,
+        chunk_size=state.chunk_size if chunk_size is None else int(chunk_size),
         transform=state.transform,
     )

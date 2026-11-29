@@ -131,7 +131,7 @@ def forward_backward(
         config.finalize_model_grads_func = _deferred_finalize
         reset_grad_metadata_keep_grads(model)
 
-    use_r3 = routing_replay.uses_rollout_replay(args) and "rollout_routed_experts" in rollout_data
+    use_r3 = bool(getattr(args, "use_rollout_routing_replay", False)) and "rollout_routed_experts" in rollout_data
     if use_r3:
         routing_replay.attach(args, data_iterator, num_microbatches, rollout_data, output_store=output_store)
         replay_ctx = routing_replay.stage(

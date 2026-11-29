@@ -8,14 +8,38 @@ report (3 x forward FLOPs over the timed window). No collectives: every rank
 computes the same values and the driver reads the first worker's.
 """
 
+import functools
+import logging
 from argparse import Namespace
 from collections.abc import Iterable
 
 import torch.distributed as dist
 
 from miles.utils.device_flops import local_peak_bf16_tflops
-from miles.utils.flops_utils import fwd_tflops_per_gpu
+from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
+from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.timer import Timer
+
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_model_flops(hf_checkpoint: str) -> ModelFlops | None:
+    try:
+        return model_flops_from_hf_config(load_hf_config(hf_checkpoint))
+    except Exception as error:
+        logger.warning("MFU will not be reported, HF config %r could not be sized: %r", hf_checkpoint, error)
+        return None
+
+
+def fwd_tflops_per_gpu(seq_lens: Iterable[int], args: Namespace, world_size: int) -> float:
+    hf_checkpoint = getattr(args, "hf_checkpoint", None)
+    if not hf_checkpoint:
+        return 0.0
+    model_flops = _cached_model_flops(str(hf_checkpoint))
+    if model_flops is None:
+        return 0.0
+    return model_flops.fwd_flops(seq_lens) / max(world_size, 1) / 1e12
 
 ACTOR_TRAIN_TIMER = "actor_train"
 

@@ -65,6 +65,7 @@ class FakeOptimizer:
 class FakeModelChunk:
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.config = SimpleNamespace(calculate_per_token_loss=False)
 
     def train(self):
         self.calls.append("train")
@@ -91,7 +92,12 @@ def rig(monkeypatch):
         if not forward_only:
             # the schedule ends by calling the (now deferred) finalize hook
             config.finalize_model_grads_func([model], None)
-        return [{"loss": torch.tensor(1.0), "per_datum": [{"sample_index": 0}]}]
+        return [
+            {
+                "loss": torch.tensor(1.0),
+                "per_datum": [{"sample_index": 0, "loss": torch.tensor(1.0), "logprobs": torch.tensor([0.0])}],
+            }
+        ]
 
     def finalize(model, num_tokens, **kwargs):
         log.append("finalize")
@@ -105,7 +111,7 @@ def rig(monkeypatch):
         _zero_grads=zero_grads,
         finalize_model_grads_with_empty_cache=finalize,
         run_forward_backward_pass=run_forward_backward_pass,
-        save=lambda iteration, model, optimizer, sched: log.append(f"save:{iteration}:{rig_args.save}"),
+        save=lambda _args, iteration, model, optimizer, sched: log.append(f"save:{iteration}:{rig_args.save}"),
         setup_train_iteration_config=lambda args, model, optimizer, disable_optimizer: config,
     )
     stubs = {
@@ -174,7 +180,8 @@ def test_units_defer_finalize_and_optim_step_runs_it_once(rig):
     optimizer = FakeOptimizer()
     for unit_id in (1, 2):
         out = rig.executor.forward_backward(rig.args, unit_id, rig.model, optimizer, {})
-        assert out == {"metrics": {"loss": 1.0}, "per_datum": [{"sample_index": 0}]}
+        assert out["metrics"] == {"loss": 1.0}
+    assert [d["sample_index"] for d in out["per_datum"]] == [0]
     assert rig.log == ["reset_grad_metadata", "fwd_bwd", "reset_grad_metadata", "fwd_bwd"], "no collective per batch"
     assert rig.executor._state["pending_finalize"] is True
 
@@ -241,7 +248,7 @@ def test_discard_grads_clears_pending_finalize(rig):
 def test_forward_only_scores_without_touching_the_window(rig):
     optimizer = FakeOptimizer()
     out = rig.executor.forward_backward(rig.args, 1, rig.model, optimizer, {}, forward_only=True)
-    assert out["per_datum"] == [{"sample_index": 0}]
+    assert [d["sample_index"] for d in out["per_datum"]] == [0]
     assert rig.log == ["fwd"], "no grad bookkeeping and no deferred finalize for a scoring pass"
     assert rig.executor._state["pending_finalize"] is False
 
@@ -249,10 +256,18 @@ def test_forward_only_scores_without_touching_the_window(rig):
 def test_save_state_writes_a_synchronous_checkpoint_and_the_gateway_metadata(rig, tmp_path):
     rig.args.save = "/native"
     rig.args.async_save = True
-    path = tmp_path / "weights" / "step-1"
-    rig.executor.save_state(rig.args, rig.model, FakeOptimizer(), str(path), metadata={"train_mode": "full"})
-    assert rig.log == [f"save:{rig.executor.SAVE_ITERATION}:{path}"], "Megatron saves into the checkpoint dir"
-    assert json.loads((path / "META.json").read_text())["train_mode"] == "full"
+    root = tmp_path / "weights"
+    written = rig.executor.save_state(
+        rig.args,
+        rig.model,
+        FakeOptimizer(),
+        root=str(root),
+        name="step-1",
+        tenant_digest="tenant-digest",
+        parametrization_fields={"base_model": "test-model", "lora_rank": 0, "lora_alpha": 0.0},
+    )
+    assert rig.log == [f"save:{rig.executor.SAVE_ITERATION}:{written.path}"], "Megatron saves into the checkpoint dir"
+    assert json.loads((written.path / "full_checkpoint.json").read_text())["train_mode"] == "full"
     assert (rig.args.save, rig.args.async_save) == ("/native", True), "args restored after the save"
 
 

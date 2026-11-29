@@ -14,7 +14,7 @@ from tinker import types as tinker_types
 from tinker.types.topk_logprobs import MASK_LOGPROB
 
 # the SDK release whose request models and semantics this gateway is written and tested against
-TINKER_SDK_VERSION = "0.36.0"
+TINKER_SDK_VERSION = "0.40.1"
 
 # JSON-wire request models; forward_backward travels as protobuf and its datums
 # are checked in build_datum instead
@@ -88,6 +88,19 @@ def validate_age_recipients(recipients: list[str]) -> None:
 def validate_create_model(payload: dict) -> None:
     request = validate_against_sdk(tinker_types.CreateModelRequest, payload)
     validate_plain_adam("optimizer_config", request.optimizer_config, tinker_types.AdamOptimizerConfig)
+
+
+def validate_load_weights_create(payload: dict) -> None:
+    """Validate create-via-load_weights requests (tinker>=0.40 create_training_client_from_state)."""
+    request = validate_against_sdk(tinker_types.LoadWeightsRequest, payload)
+    if request.session_id is None or request.model_seq_id is None:
+        raise UserInputError("load_weights without model_id requires session_id and model_seq_id")
+    if request.seq_id is not None:
+        raise UserInputError("load_weights cannot specify both seq_id and session_id")
+    if request.optimizer_config is not None:
+        if request.optimizer:
+            raise UserInputError("optimizer_config cannot be set when optimizer=True")
+        validate_plain_adam("optimizer_config", request.optimizer_config, tinker_types.AdamOptimizerConfig)
 
 
 def validate_sample_options(request) -> None:
@@ -248,6 +261,20 @@ def decode_sample_request(payload: dict) -> dict:
 # -------- result rendering (JSON; proto_codec renders the binary forms) --------
 
 
+_SC_WEIGHTED_METRIC_KEYS = (
+    "sc_head_mass",
+    "sc_train_head_mass",
+    "sc_correction",
+    "sc_tail_ratio",
+    "sc_is_weight",
+    "sc_is_clipped_frac",
+    "sc_is_masked_frac",
+    "sc_missing_topk_frac",
+    "train_rollout_kl",
+    "train_rollout_logprob_abs_diff",
+)
+
+
 def forward_backward_metrics(outputs: list[dict]) -> dict[str, float]:
     """Request-level metrics in the SDK's ``name:reduction`` form."""
     metrics: dict[str, float] = {
@@ -265,8 +292,18 @@ def forward_backward_metrics(outputs: list[dict]) -> dict[str, float]:
     for output in outputs:
         for key, value in (output.get("metrics") or {}).items():
             extra_sums[key] = extra_sums.get(key, 0.0) + float(value)
-    for key, value in extra_sums.items():
-        metrics[key] = value
+    if extra_sums:
+        active_tokens = extra_sums.pop("sc_active_tokens", 0.0)
+        if active_tokens > 0.0:
+            metrics["sc_active_tokens:sum"] = active_tokens
+            for key in _SC_WEIGHTED_METRIC_KEYS:
+                if key in extra_sums:
+                    metrics[f"{key}:mean"] = extra_sums.pop(key) / active_tokens
+        else:
+            for key in _SC_WEIGHTED_METRIC_KEYS:
+                extra_sums.pop(key, None)
+        for key, value in extra_sums.items():
+            metrics[key] = value
     return metrics
 
 
@@ -313,7 +350,12 @@ def render_result(result: dict) -> dict:
     if op == "save_weights_external":
         return {"type": "save_weights_external", "path": result["path"], "size_bytes": result["size_bytes"]}
     if op == "load_state":
-        return {"type": "load_weights"}
+        rendered = {"type": "load_weights"}
+        if result.get("path") is not None:
+            rendered["path"] = result["path"]
+        if result.get("model_id") is not None:
+            rendered["model_id"] = result["model_id"]
+        return rendered
     if op == "optim_step":
         return {"type": "optim_step", "metrics": result["metrics"]}
     raise AssertionError(f"unrenderable result op {op!r}")

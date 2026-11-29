@@ -44,12 +44,39 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
             "ppo": ("clip_low_threshold", "clip_high_threshold"),
             "cispo": ("clip_low_threshold", "clip_high_threshold"),
             "dro": ("beta",),
+            "score_centering": (
+                "tis_clip",
+                "mis_low",
+                "mis_high",
+                "score_centering_tis_clip",
+                "score_centering_mis_low",
+                "score_centering_mis_high",
+            ),
         }.get(payload["loss_fn"], ())
         for key in config_keys:
             if key in loss_fn_config:
                 value = loss_fn_config[key]
                 if type(value) not in (int, float) or not math.isfinite(value):
                     raise UserInputError(f"loss_fn_config[{key!r}] must be a finite number")
+        if payload["loss_fn"] == "score_centering":
+            mode = loss_fn_config.get("score_centering_is", "none")
+            if mode not in ("none", "tis", "mis"):
+                raise UserInputError(
+                    f"loss_fn_config['score_centering_is'] must be one of ('none', 'tis', 'mis'), got {mode!r}"
+                )
+            tis_clip = loss_fn_config.get("tis_clip", loss_fn_config.get("score_centering_tis_clip"))
+            if tis_clip is not None and tis_clip <= 0:
+                raise UserInputError(f"loss_fn_config['tis_clip'] must be > 0, got {tis_clip!r}")
+            mis_low = loss_fn_config.get("mis_low", loss_fn_config.get("score_centering_mis_low"))
+            mis_high = loss_fn_config.get("mis_high", loss_fn_config.get("score_centering_mis_high"))
+            if mis_low is not None and mis_low < 0:
+                raise UserInputError(f"loss_fn_config['mis_low'] must be >= 0, got {mis_low!r}")
+            if mis_high is not None and mis_high <= 0:
+                raise UserInputError(f"loss_fn_config['mis_high'] must be > 0, got {mis_high!r}")
+            if mis_low is not None and mis_high is not None and mis_low >= mis_high:
+                raise UserInputError(
+                    f"loss_fn_config['mis_low'] ({mis_low}) must be < loss_fn_config['mis_high'] ({mis_high})"
+                )
     total_tokens = 0
     for index, datum in enumerate(datums):
         validate_token_ids(datum["tokens"], config.vocab_size, f"datum {index}: model_input")
@@ -114,6 +141,12 @@ def validate_seq_id(value, name: str, minimum: int = 1) -> int:
 def validate_checkpoint_segment(segment: str) -> None:
     """Reject client path segments that could escape the checkpoint root."""
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", segment) is None:
+        raise UserInputError(f"invalid checkpoint path segment {segment!r}")
+
+
+def validate_model_id_segment(segment: str) -> None:
+    """Validate the model_id segment of a tinker:// URI (allows ':' as in session:train:seq)."""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", segment) is None:
         raise UserInputError(f"invalid checkpoint path segment {segment!r}")
 
 

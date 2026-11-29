@@ -258,6 +258,91 @@ class TinkerService:
                 return
             self.futures.resolve(record.create_request_id, {"op": "create_model", "model_id": record.model_id})
 
+    def create_model_from_weights(self, tenant: str, payload: dict) -> tuple[str, str]:
+        """Create a model directly from a weights checkpoint (tinker>=0.40 create-via-load_weights)."""
+        session = self._session_for(tenant, payload["session_id"])
+        model_seq_id = validate_seq_id(payload["model_seq_id"], "model_seq_id", minimum=0)
+        if (previous := session.models_by_seq.get(model_seq_id)) is not None:
+            request_id, model_id = previous
+            request_id = self.futures.request_id_for_retry(request_id, model_id, tenant)
+            session.models_by_seq[model_seq_id] = (request_id, model_id)
+            return request_id, model_id
+        requested_base_model = payload.get("base_model")
+        if requested_base_model is not None and requested_base_model != self.config.base_model:
+            raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {requested_base_model!r}")
+        source, ckpt_path = self._resolve_checkpoint_for_load(tenant, payload)
+        source_train_mode = source.get("train_mode", "lora")
+        if source_train_mode != self.config.train_mode:
+            raise UserInputError(
+                f"checkpoint {payload['path']!r} was saved with train_mode={source_train_mode!r}; "
+                f"this gateway serves train_mode={self.config.train_mode!r}"
+            )
+        if source["base_model"] != self.config.base_model:
+            raise UserInputError(
+                f"checkpoint {payload['path']!r} has base_model={source['base_model']!r}; "
+                f"this gateway serves {self.config.base_model!r}"
+            )
+        if self.config.train_mode == "full":
+            rank, alpha = 0, 0.0
+        else:
+            rank = source["lora_rank"]
+            alpha = source["lora_alpha"]
+            validate_model_config({"rank": rank}, self.config)
+        if not self.free_slots:
+            raise UserInputError(f"no free adapter slots (capacity {self.config.n_slots})")
+        slot = min(self.free_slots)
+        self.free_slots.remove(slot)
+
+        # Tinker SDK >=0.40 derives the model_id deterministically for create-via-load_weights.
+        model_id = f"{payload['session_id']}:train:{model_seq_id}"
+        future = self.futures.create(model_id, tenant)
+        record = ModelRecord(
+            model_id=model_id,
+            session_id=payload["session_id"],
+            tenant=tenant,
+            slot=slot,
+            base_model=self.config.base_model,
+            lora_rank=rank,
+            lora_alpha=alpha,
+            create_request_id=future.request_id,
+        )
+        self.models[model_id] = record
+        self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot))
+        task = asyncio.create_task(
+            self._run_create_model_from_weights(record, ckpt_path, payload["path"], bool(payload["optimizer"]))
+        )
+        self._create_tasks.add(task)
+        task.add_done_callback(self._create_tasks.discard)
+        task.add_done_callback(self._observe_background_task)
+        session.models_by_seq[model_seq_id] = (future.request_id, model_id)
+        return future.request_id, model_id
+
+    async def _run_create_model_from_weights(
+        self, record: ModelRecord, ckpt_path: str, tinker_path: str, load_optimizer: bool
+    ) -> None:
+        async with self._trainer_lock:
+            if self.models.get(record.model_id) is not record:
+                return
+            fields = build_parametrization_fields(record, self.config)
+            failure = await self.backend.load_slot(
+                record.slot,
+                record.lora_rank,
+                record.lora_alpha,
+                source={
+                    "path": os.path.realpath(ckpt_path),
+                    "load_optimizer": load_optimizer,
+                    "parametrization_fields": fields,
+                },
+            )
+            record.slot_initialized = True
+            if failure is not None:
+                await self._close_model(record.model_id, failure["error"], "server")
+                return
+            self.futures.resolve(
+                record.create_request_id,
+                {"op": "load_state", "path": tinker_path, "model_id": record.model_id},
+            )
+
     def get_model(self, tenant: str, model_id: str) -> ModelRecord:
         record = self.models.get(model_id)
         if record is None:
@@ -470,23 +555,22 @@ class TinkerService:
                 # best effort after a committed save: the .deleting dirs go on the next pass or at startup
                 logger.exception(f"could not delete retired adapter dirs under {root}")
 
-    async def _load_state(self, record: ModelRecord, payload: dict) -> dict:
+    def _resolve_checkpoint_for_load(self, tenant: str, payload: dict) -> tuple[dict, str]:
         source_id, kind, name = parse_tinker_path(payload["path"])
         if kind != "weights":
             raise UserInputError(f"cannot load {kind} into a training model; use a save_state checkpoint")
         checkpoint_dir = resolve_checkpoint_dir(self.config.checkpoint_root, source_id, kind, name)
         source_tenant = payload.get("weights_access_token")
         if source_tenant is None:
-            source_tenant = record.tenant
+            source_tenant = tenant
         committed = self.backend.resolve_adapter(os.path.dirname(checkpoint_dir), name, source_tenant, source_id)
         if committed is None:
             # saved before commits: torch_dist with META.json, which the trainer's legacy loader reads
-            source, ckpt_path = (
-                read_checkpoint_metadata(checkpoint_dir, source_tenant, payload["path"]),
-                checkpoint_dir,
-            )
-        else:
-            source, ckpt_path = committed["parametrization"], committed["path"]
+            return read_checkpoint_metadata(checkpoint_dir, source_tenant, payload["path"]), checkpoint_dir
+        return committed["parametrization"], committed["path"]
+
+    async def _load_state(self, record: ModelRecord, payload: dict) -> dict:
+        source, ckpt_path = self._resolve_checkpoint_for_load(record.tenant, payload)
         # the trainer checks the rest of the parametrization against the model
         source_train_mode = source.get("train_mode", "lora")
         if source_train_mode != self.config.train_mode:
