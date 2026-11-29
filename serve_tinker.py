@@ -13,9 +13,11 @@ from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
+from miles.tinker.routing_cache import RoutingCache
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import assert_installed_sdk_version
+from miles.tinker.topk_cache import TopkCache
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import Disposer, with_disposer
@@ -27,6 +29,72 @@ from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo, init_or
 logger = logging.getLogger(__name__)
 
 
+def _extract_routing_shape(args, hf_config) -> tuple[int, int, int]:
+    megatron = args.raw_megatron.base_args if getattr(args, "raw_megatron", None) is not None else {}
+    num_layers = megatron.get("num_layers") or getattr(hf_config, "num_hidden_layers", None)
+    topk = (
+        megatron.get("moe_router_topk")
+        or getattr(hf_config, "num_experts_per_tok", None)
+        or getattr(hf_config, "moe_router_topk", None)
+    )
+    num_experts = (
+        megatron.get("num_experts")
+        or getattr(hf_config, "n_routed_experts", None)
+        or getattr(hf_config, "num_experts", None)
+        or getattr(hf_config, "num_local_experts", None)
+    )
+    if not (num_layers and topk and num_experts):
+        raise ValueError(
+            f"--use-rollout-routing-replay needs num_layers ({num_layers}), topk ({topk}), "
+            f"and num_experts ({num_experts}) from model args or HF config"
+        )
+    return int(num_layers), int(topk), int(num_experts)
+
+
+def _build_routing_cache(args, hf_config) -> tuple[RoutingCache | None, bool]:
+    if not getattr(args, "use_rollout_routing_replay", False):
+        return None, False
+    num_layers, topk, num_experts = _extract_routing_shape(args, hf_config)
+    capture_mode = getattr(args, "tinker_routing_capture_mode", "auto")
+    if capture_mode == "auto":
+        capture_mode = "full" if getattr(args, "pause_generation_mode", "in_place") == "retract" else "incremental"
+    if capture_mode not in ("full", "incremental"):
+        raise ValueError(f"unknown routing capture mode: {capture_mode}")
+    full_capture = capture_mode == "full"
+    cache = RoutingCache(
+        num_layers=num_layers,
+        topk=topk,
+        num_experts=num_experts,
+        max_bytes=args.tinker_routing_cache_max_bytes,
+        ttl_s=args.tinker_routing_cache_ttl_s,
+        prefix_stride=args.tinker_routing_prefix_stride,
+    )
+    logger.info(
+        "tinker R3: enabled (L=%d, K=%d, E=%d, policy=%s, capture_mode=%s, max_bytes=%d)",
+        num_layers,
+        topk,
+        num_experts,
+        args.tinker_routing_replay_policy,
+        capture_mode,
+        cache.max_bytes,
+    )
+    return cache, full_capture
+
+
+def _build_topk_cache(args) -> TopkCache | None:
+    k = int(getattr(args, "rollout_top_logprobs_num", 0) or 0)
+    if k <= 0:
+        return None
+    cache = TopkCache(
+        topk=k,
+        max_bytes=args.tinker_topk_cache_max_bytes,
+        ttl_s=args.tinker_topk_cache_ttl_s,
+        prefix_stride=args.tinker_topk_prefix_stride,
+    )
+    logger.info("tinker top-K cache: enabled (K=%d, max_bytes=%d, ttl_s=%.1f)", k, cache.max_bytes, cache.ttl_s)
+    return cache
+
+
 async def serve(args, *, disposer: Disposer):
     assert_installed_sdk_version()
     full = args.tinker_train_mode == "full"
@@ -35,11 +103,16 @@ async def serve(args, *, disposer: Disposer):
     trainer_configs = compute_trainer_configs(args)
     [actor_config] = [config for config in trainer_configs if config.role == ACTOR_ROLE]
     ckpt_load_config = compute_trainer_ckpt_load_config(args, actor_config)
-    assert ckpt_load_config is not None
-    assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    if args.train_backend == "megatron":
+        assert ckpt_load_config is not None
+        assert (
+            ckpt_load_config.load == args.hf_checkpoint
+        ), "Tinker trainers and engines must load the same frozen HF base"
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
+    if args.tinker_max_tokens_per_datum is not None:
+        max_tokens_per_datum = min(max_tokens_per_datum, args.tinker_max_tokens_per_datum)
     if args.max_tokens_per_gpu is not None:
         if args.train_backend == "megatron":
             # The trainer pads each packed microbatch to this multiple.
@@ -51,7 +124,8 @@ async def serve(args, *, disposer: Disposer):
                 local_token_limit -= local_token_limit % 2
             trainer_token_limit = local_token_limit * cp_size
         else:
-            cp_size = getattr(args, "context_parallel_size", 1) or 1
+            raw_titan = getattr(args, "raw_torchtitan", None)
+            cp_size = (getattr(raw_titan, "context_parallel_size", 1) if raw_titan is not None else 1) or 1
             trainer_token_limit = args.max_tokens_per_gpu * cp_size
         max_tokens_per_datum = min(max_tokens_per_datum, trainer_token_limit)
     assert max_tokens_per_datum > 0, "trainer token budget must fit at least one padding block"
@@ -98,6 +172,7 @@ async def serve(args, *, disposer: Disposer):
         exports_tinker_names=False if full else bool(lora_layout.tinker_name_renames),
         max_tokens_per_datum=max_tokens_per_datum,
         max_tokens_per_sample=max_tokens_per_sample,
+        max_tokens_per_request=args.tinker_max_tokens_per_request,
         lora_alpha=None if full else args.lora_alpha,
         lora_type=args.lora_type,
         experts_shared_outer_loras=args.experts_shared_outer_loras,
@@ -107,6 +182,7 @@ async def serve(args, *, disposer: Disposer):
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
         lease_timeout_s=args.tinker_lease_timeout_s,
+        batch_token_budget=args.tinker_unit_token_budget,
         coalesce_wait_s=args.tinker_coalesce_wait_s,
         coalesce_max_wait_s=args.tinker_coalesce_max_wait_s,
         train_mode=args.tinker_train_mode,
@@ -120,10 +196,14 @@ async def serve(args, *, disposer: Disposer):
             * args.raw_megatron.base_args["context_parallel_size"]
         )
     else:
-        tp_size = getattr(args, "tensor_model_parallel_size", 1) or 1
-        pp_size = getattr(args, "pipeline_model_parallel_size", 1) or 1
-        cp_size = getattr(args, "context_parallel_size", 1) or 1
+        raw_titan = getattr(args, "raw_torchtitan", None)
+        tp_size = (getattr(raw_titan, "tensor_model_parallel_size", 1) if raw_titan is not None else 1) or 1
+        pp_size = (getattr(raw_titan, "pipeline_model_parallel_size", 1) if raw_titan is not None else 1) or 1
+        cp_size = (getattr(raw_titan, "context_parallel_size", 1) if raw_titan is not None else 1) or 1
         dp_size = actor_world_size // (tp_size * pp_size * cp_size)
+    routing_cache, full_routing_capture = _build_routing_cache(args, hf_config)
+    topk_cache = _build_topk_cache(args)
+    deterministic_inference = bool(args.sglang.common_value("enable_deterministic_inference"))
     backend = MilesBackend(
         trainer,
         router_url,
@@ -134,6 +214,11 @@ async def serve(args, *, disposer: Disposer):
         perf_log_path=f"{checkpoint_root}/perf.jsonl",
         train_mode=args.tinker_train_mode,
         inference_controller=inference_controller,
+        routing_cache=routing_cache,
+        routing_policy=args.tinker_routing_replay_policy,
+        full_routing_capture=full_routing_capture,
+        topk_cache=topk_cache,
+        deterministic_inference=deterministic_inference,
     )
     service = TinkerService(backend, config)
 

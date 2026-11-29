@@ -53,9 +53,9 @@ class TinkerConfig(BaseConfig):
         Arg(help="Maximum tokens the scheduler packs into one training work unit (default: 262144)"),
     ] = 262_144
     tinker_max_tokens_per_datum: A[
-        int,
-        Arg(help="Maximum tokens (model_input + target) of one Datum; longer rows are rejected (default: 32768)"),
-    ] = 32768
+        int | None,
+        Arg(help="Optional cap on tokens (model_input + target) of one Datum (default: model/trainer limit)"),
+    ] = None
     tinker_max_tokens_per_request: A[
         int,
         Arg(help="Maximum total tokens of one forward/forward_backward request (default: 4000000)"),

@@ -421,7 +421,10 @@ class TinkerService:
     async def _run_batch(self, batch: BatchUnit) -> None:
         # slot-contiguous order; outputs come back aligned to it
         refs = sorted(batch.datums, key=lambda ref: ref.model_queue.slot)
-        slot_datums = [(ref.model_queue.slot, ref.datum) for ref in refs]
+        if getattr(self.backend, "uses_tenant_caches", False):
+            slot_datums = [(ref.model_queue.slot, ref.datum | {"tenant": ref.model_queue.tenant}) for ref in refs]
+        else:
+            slot_datums = [(ref.model_queue.slot, ref.datum) for ref in refs]
         self._batch_counter += 1
         forward = (
             self.backend.forward_backward if batch.op == CommandOp.FORWARD_BACKWARD else self.backend.forward_only
@@ -910,6 +913,8 @@ class TinkerService:
                 )
             }
         }
+        if getattr(self.backend, "uses_tenant_caches", False):
+            payload = payload | {"tenant": tenant}
         lora_name, lora_path = (
             resolve_sampler_checkpoint(self.config, tenant, model_path, self.backend.resolve_adapter)
             if model_path
@@ -966,6 +971,8 @@ class TinkerService:
         while True:
             await asyncio.sleep(30)
             await self._expire_sessions()
+            if hasattr(self.backend, "sweep"):
+                self.backend.sweep()
 
     async def _expire_sessions(self) -> None:
         async with self._trainer_lock:
