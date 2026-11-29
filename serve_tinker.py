@@ -111,6 +111,8 @@ async def serve(args, *, disposer: Disposer):
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
     max_tokens_per_datum = hf_config.max_position_embeddings
+    if args.train_backend == "torchtitan" and getattr(args, "raw_torchtitan", None) is not None:
+        max_tokens_per_datum = min(max_tokens_per_datum, args.raw_torchtitan.seq_length)
     if args.tinker_max_tokens_per_datum is not None:
         max_tokens_per_datum = min(max_tokens_per_datum, args.tinker_max_tokens_per_datum)
     if args.max_tokens_per_gpu is not None:

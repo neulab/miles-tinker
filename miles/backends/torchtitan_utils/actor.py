@@ -39,6 +39,8 @@ logger = logging.getLogger(__name__)
 
 
 def _steps_per_rollout(args: TrainerConfig) -> int:
+    if not getattr(args, "rollout_batch_size", None) or not getattr(args, "global_batch_size", None):
+        return 1
     return max(args.rollout_batch_size * args.n_samples_per_prompt // args.global_batch_size, 1)
 
 
@@ -71,7 +73,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         config = build_trainer_config(
             args,
             hf_assets_path=args.hf_checkpoint,
-            lr_total_steps=args.num_rollout * _steps_per_rollout(args),
+            lr_total_steps=(args.num_rollout or 1) * _steps_per_rollout(args),
             dump_subdir="actor",
             with_lora=is_lora_enabled(args),
         )

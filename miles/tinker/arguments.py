@@ -42,6 +42,7 @@ def _configure_full_fine_tuning(args) -> None:
     assert (
         args.use_dynamic_batch_size
     ), "--tinker-train-mode full requires --use-dynamic-batch-size --max-tokens-per-gpu"
+    assert not args.calculate_per_token_loss, "Tinker losses are exact sums; drop --calculate-per-token-loss"
     if args.train_backend == "megatron":
         assert not args.overlap_grad_reduce and not args.overlap_param_gather, (
             "--tinker-train-mode full accumulates gradients across forward_backward calls by deferring "
@@ -51,7 +52,6 @@ def _configure_full_fine_tuning(args) -> None:
             "--tinker-train-mode full resets Adam moments in place on load_state and reset_to_base; "
             "--use-precision-aware-optimizer (scaled master params) is not supported"
         )
-        assert not args.calculate_per_token_loss, "Tinker losses are exact sums; drop --calculate-per-token-loss"
         if getattr(args, "check_for_nan_in_loss_and_grad", False):
             # Megatron's DDP nan check raises inside the grad sync and kills the trainer; optim_step vetoes instead
             logger.info(
