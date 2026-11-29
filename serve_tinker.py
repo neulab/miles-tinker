@@ -1,107 +1,163 @@
 import asyncio
 import logging
-import os
-
-from miles.tinker.memory import configure_numpy_allocation
-
-# NumPy checks this at import time. Ray/Torch/runtime imports below can import
-# NumPy, so configuring it inside serve() would be too late.
-configure_numpy_allocation()
+from contextlib import suppress
 
 import uvicorn
 
-try:
-    import uvloop
-except ImportError:  # optional: the sglang image ships it, a bare miles install may not
-    uvloop = None
-
-from miles.ray.rollout.inference_controller import InferenceController
-from miles.ray.train.group import TrainerController
-from miles.ray.wiring import launch_worker_manager
+from miles.backends.training_utils.checkpoint.adapter.parametrization import base_model_fingerprint
+from miles.ray.placement_group import create_trainer_handles
+from miles.ray.rollout.router_manager import resolve_router_addrs
+from miles.ray.specs.inference import compute_router_providers, create_inference_controller_handle
+from miles.ray.specs.train import ACTOR_ROLE, compute_trainer_configs
+from miles.ray.train.init_request import TrainerControllerInitRequest
+from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
-from miles.tinker.runtime import MilesBackend
+from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app
-from miles.utils import object_store
+from miles.tinker.server.encoding import assert_installed_sdk_version
+from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import parse_args
-from miles.utils.audit_utils.process_identity import MainProcessIdentity
+from miles.utils.async_utils import Disposer, with_disposer
+from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.http_utils import init_http_client
-from miles.utils.logging_utils import configure_logger
+from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
+from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo, init_orchestration_script
 
 logger = logging.getLogger(__name__)
 
 
-async def serve(args):
-    train_mode = args.tinker_train_mode
-    assert train_mode == "full" or args.multi_lora, "--tinker-train-mode lora requires --multi-lora-n-adapters > 0"
-    configure_logger(args, source=MainProcessIdentity())
-    logger.info("tinker NumPy allocation: NUMPY_MADVISE_HUGEPAGE=%s", os.environ["NUMPY_MADVISE_HUGEPAGE"])
+async def serve(args, *, disposer: Disposer):
+    assert_installed_sdk_version()
+    full = args.tinker_train_mode == "full"
+    assert full or args.multi_lora, "serve_tinker --tinker-train-mode lora requires --multi-lora-n-adapters > 0"
+    validate_tinker_args(args)
+    trainer_configs = compute_trainer_configs(args)
+    [actor_config] = [config for config in trainer_configs if config.role == ACTOR_ROLE]
+    ckpt_load_config = compute_trainer_ckpt_load_config(args, actor_config)
+    assert ckpt_load_config is not None
+    assert ckpt_load_config.load == args.hf_checkpoint, "Tinker trainers and engines must load the same frozen HF base"
+    full_hf_config = load_hf_config(args.hf_checkpoint)
+    hf_config = full_hf_config.get_text_config()
+    max_tokens_per_datum = hf_config.max_position_embeddings
+    if args.max_tokens_per_gpu is not None:
+        if args.train_backend == "megatron":
+            # The trainer pads each packed microbatch to this multiple.
+            pad_size = args.raw_megatron.base_args["tensor_model_parallel_size"] * args.data_pad_size_multiplier
+            local_token_limit = args.max_tokens_per_gpu // pad_size * pad_size
+            cp_size = args.raw_megatron.base_args["context_parallel_size"]
+            if cp_size > 1:
+                # each rank holds two equal zigzag chunks per datum
+                local_token_limit -= local_token_limit % 2
+            trainer_token_limit = local_token_limit * cp_size
+        else:
+            cp_size = getattr(args, "context_parallel_size", 1) or 1
+            trainer_token_limit = args.max_tokens_per_gpu * cp_size
+        max_tokens_per_datum = min(max_tokens_per_datum, trainer_token_limit)
+    assert max_tokens_per_datum > 0, "trainer token budget must fit at least one padding block"
+    engine_context_length = (
+        args.rollout_max_context_len
+        or args.sglang.common_value("context_length")
+        or hf_config.max_position_embeddings
+    )
+    # SGLang rejects inputs with len >= min(context_len - 1, kv_capacity - 1) - 5, assuming the KV pool
+    # exceeds one context; a sequence sampled up to the window must still be accepted as a scoring prompt.
+    max_tokens_per_sample = min(max_tokens_per_datum, engine_context_length - 7)
+    checkpoint_root = args.tinker_checkpoint_root
+    # a second gateway on this root fails here, not after the trainer and engines start; released after they stop
+    checkpoint_root_lock = take_checkpoint_root(checkpoint_root)
+    disposer.add(checkpoint_root_lock.close)
+    capability = init_orchestration_script(ArgvOrchestratorStartupInfo.create(args), disposer=disposer)
+    trainer_request = TrainerControllerInitRequest(
+        num_rollout=args.num_rollout,
+        wandb_run_id=args.wandb_run_id,
+        mlflow_run_id=args.mlflow_run_id,
+        ckpt_load_config=ckpt_load_config,
+    )
 
-    # no RolloutExecutor here; the gateway posts /generate itself
+    await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
+    inference_controller = create_inference_controller_handle(capability=capability)
+    await inference_controller.init()
+    disposer.add(inference_controller)
+    args.inference_runtime_mut_state.set_(await inference_controller.get_inference_runtime_immut_state())
     init_http_client(args)
 
-    _worker_manager = launch_worker_manager(args)
-    object_store.init_instance(args, contribute_segment=False)
+    trainer = create_trainer_handles(args, trainer_configs=trainer_configs, capability=capability)[
+        actor_config.trainer_id
+    ]
+    await trainer.init(trainer_request)
+    disposer.add(trainer)
 
-    inference_controller = InferenceController(args)
-    await inference_controller.init()
-
-    trainer = TrainerController(
-        args=args,
-        role="actor",
-        with_ref=False,
-        with_opd_teacher=False,
-        inference_controller=inference_controller,
-        rollout_executor=None,
-    )
-    await trainer.init()
-
-    checkpoint_root = args.tinker_checkpoint_root or (args.save and f"{args.save}/tinker")
-    assert checkpoint_root, "set --tinker-checkpoint-root (or --save to derive <save>/tinker)"
-    # the backend keeps its perf log beside the checkpoints, whichever flag named the root
-    args.tinker_checkpoint_root = checkpoint_root
+    lora_layout = None if full else get_hf_lora_targets(full_hf_config.to_dict())
     config = GatewayConfig(
         base_model=args.tinker_base_model or args.hf_checkpoint,
-        # full fine-tuning: one tenant, slot 0 is the base model
-        n_slots=args.multi_lora_n_adapters if train_mode == "lora" else 1,
+        n_slots=1 if full else args.multi_lora_n_adapters,
         checkpoint_root=checkpoint_root,
-        lora_alpha=args.lora_alpha if train_mode == "lora" else None,
+        public_url=args.tinker_public_url,
+        vocab_size=hf_config.vocab_size,
+        exports_tinker_names=False if full else bool(lora_layout.tinker_name_renames),
+        max_tokens_per_datum=max_tokens_per_datum,
+        max_tokens_per_sample=max_tokens_per_sample,
+        lora_alpha=None if full else args.lora_alpha,
+        lora_type=args.lora_type,
+        experts_shared_outer_loras=args.experts_shared_outer_loras,
+        base_model_fingerprint=base_model_fingerprint(hf_config.to_dict()),
+        max_lora_rank=args.lora_rank,
+        trains_attn="attn" in args.tinker_lora_groups,
+        trains_mlp="mlp" in args.tinker_lora_groups,
+        trains_unembed="unembed" in args.tinker_lora_groups,
         lease_timeout_s=args.tinker_lease_timeout_s,
-        unit_token_budget=args.tinker_unit_token_budget,
-        train_mode=train_mode,
-        retrieve_poll_timeout_s=args.tinker_retrieve_poll_timeout_s,
-        sampler_versions_to_keep=args.tinker_sampler_versions_to_keep,
         coalesce_wait_s=args.tinker_coalesce_wait_s,
         coalesce_max_wait_s=args.tinker_coalesce_max_wait_s,
-        max_concurrent_samples=args.tinker_max_concurrent_samples,
-        max_tokens_per_datum=args.tinker_max_tokens_per_datum,
-        max_tokens_per_request=args.tinker_max_tokens_per_request,
-        routing_replay_policy=args.tinker_routing_replay_policy,
+        train_mode=args.tinker_train_mode,
     )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-    backend = MilesBackend(args, trainer, router_url, inference_controller=inference_controller)
+    actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
+    if args.train_backend == "megatron":
+        dp_size = actor_world_size // (
+            args.raw_megatron.base_args["tensor_model_parallel_size"]
+            * args.raw_megatron.base_args["pipeline_model_parallel_size"]
+            * args.raw_megatron.base_args["context_parallel_size"]
+        )
+    else:
+        tp_size = getattr(args, "tensor_model_parallel_size", 1) or 1
+        pp_size = getattr(args, "pipeline_model_parallel_size", 1) or 1
+        cp_size = getattr(args, "context_parallel_size", 1) or 1
+        dp_size = actor_world_size // (tp_size * pp_size * cp_size)
+    backend = MilesBackend(
+        trainer,
+        router_url,
+        lora_layout,
+        dp_size=dp_size,
+        context_len=engine_context_length,
+        max_concurrent_samples=args.tinker_max_concurrent_samples,
+        perf_log_path=f"{checkpoint_root}/perf.jsonl",
+        train_mode=args.tinker_train_mode,
+        inference_controller=inference_controller,
+    )
     service = TinkerService(backend, config)
 
     server = uvicorn.Server(
         uvicorn.Config(
-            build_app(service),
-            host="0.0.0.0",
-            port=args.tinker_server_port,
-            log_level="info",
-            # one log line per request costs the loop 5-20% of its time at hundreds of requests per second
-            access_log=False,
-            # idle keep-alive sockets outlive a stall; at the 5 s default a slow GC pass drops them (SDK ReadError)
-            timeout_keep_alive=60,
+            build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
         )
     )
     logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
-    await asyncio.gather(service.run(), server.serve())
+    # supervise both: a crashed dispatcher must take the HTTP server down with it,
+    # not keep answering /healthz while every training future pends forever
+    service_task = asyncio.create_task(service.run())
+    server_task = asyncio.create_task(server.serve())
+    try:
+        done, _ = await asyncio.wait({service_task, server_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in (service_task, server_task):
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 if __name__ == "__main__":
-    args = parse_args(entry="serve")
-    # commands ship one work unit at a time; its size is the batch size
-    args.use_dynamic_global_batch_size = True
-    args.delay_split_train_data_by_dp = True
-    # one loop serves HTTP and drives the trainer; uvloop (with uvicorn's httptools) cuts its per-request cost by a quarter
-    (uvloop.run if uvloop is not None else asyncio.run)(serve(args))
+    args = parse_args(entry="serve", preprocess_args=configure_tinker_args)
+    asyncio.run(with_disposer(serve, args))

@@ -17,7 +17,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from miles.backends.training_utils.loss_hub import fused_lm_head
+from miles.backends.training_utils.loss.hub import fused_lm_head
 
 
 class MTPWindow:

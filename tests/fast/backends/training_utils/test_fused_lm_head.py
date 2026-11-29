@@ -20,8 +20,8 @@ import torch
 import torch.nn.functional as F
 from tests.fast.backends.training_utils.loss.loss_test_utils import make_args, make_parallel_state
 
-from miles.backends.training_utils.loss_hub import fused_lm_head, math_utils
-from miles.backends.training_utils.loss_hub.fused_lm_head import (
+from miles.backends.training_utils.loss.hub import fused_lm_head, math_utils
+from miles.backends.training_utils.loss.hub.fused_lm_head import (
     HeadState,
     activate,
     chunk_size,
@@ -32,7 +32,7 @@ from miles.backends.training_utils.loss_hub.fused_lm_head import (
     vocab_parallel_fused_linear_cross_entropy,
     vocab_parallel_fused_linear_logprobs,
 )
-from miles.backends.training_utils.loss_hub.logit_processors import get_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.logit_processors import get_log_probs_and_entropy
 
 T, H, V = 37, 64, 131
 CHUNK_SIZES = [1, 5, 64]
