@@ -13,7 +13,7 @@ from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
 from miles.tinker.core.types import GatewayConfig
-from miles.tinker.routing_cache import RoutingCache
+from miles.tinker.routing_cache import RoutingCache, extract_routing_shape
 from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import assert_installed_sdk_version
@@ -30,25 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_routing_shape(args, hf_config) -> tuple[int, int, int]:
-    megatron = args.raw_megatron.base_args if getattr(args, "raw_megatron", None) is not None else {}
-    num_layers = megatron.get("num_layers") or getattr(hf_config, "num_hidden_layers", None)
-    topk = (
-        megatron.get("moe_router_topk")
-        or getattr(hf_config, "num_experts_per_tok", None)
-        or getattr(hf_config, "moe_router_topk", None)
-    )
-    num_experts = (
-        megatron.get("num_experts")
-        or getattr(hf_config, "n_routed_experts", None)
-        or getattr(hf_config, "num_experts", None)
-        or getattr(hf_config, "num_local_experts", None)
-    )
-    if not (num_layers and topk and num_experts):
-        raise ValueError(
-            f"--use-rollout-routing-replay needs num_layers ({num_layers}), topk ({topk}), "
-            f"and num_experts ({num_experts}) from model args or HF config"
-        )
-    return int(num_layers), int(topk), int(num_experts)
+    return extract_routing_shape(args, hf_config)
 
 
 def _build_routing_cache(args, hf_config) -> tuple[RoutingCache | None, bool]:

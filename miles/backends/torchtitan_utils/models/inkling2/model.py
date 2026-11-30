@@ -288,16 +288,20 @@ class Inkling2Model(Decoder):
                 continue
             local.mul_((targets[name] / norms.clamp(min=1e-12)).to(local.dtype))
 
-    def _run_layer(self, layer, blocks, partial, docs, messages=None):
+    def _run_layer(self, layer, blocks, partial, docs, messages=None, *, pass_idx: int = 0):
+        from miles.backends.torchtitan_utils.routing_replay import loop_pass
+
         if not (self.activation_checkpoint and torch.is_grad_enabled()):
-            return layer(blocks, partial, docs, messages)
+            with loop_pass(pass_idx):
+                return layer(blocks, partial, docs, messages)
         count = len(blocks)
         bank = messages[1] if messages is not None else []
 
         def run(partial_, *tensors):
             blocks_ = list(tensors[:count])
             messages_ = None if messages is None else (messages[0], list(tensors[count:]), messages[2])
-            new_blocks, new_partial = layer(blocks_, partial_, docs, messages_)
+            with loop_pass(pass_idx):
+                new_blocks, new_partial = layer(blocks_, partial_, docs, messages_)
             return (new_partial, *new_blocks[count:])
 
         new_partial, *appended = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
@@ -327,7 +331,7 @@ class Inkling2Model(Decoder):
                 blocks, partial = list(prelude_blocks), prelude_partial
             for core_index, layer in enumerate(layers[self.core.start : self.core.stop]):
                 messages = None if bank is None else (self.loop_queries, bank, core_index)
-                blocks, partial = self._run_layer(layer, blocks, partial, docs, messages)
+                blocks, partial = self._run_layer(layer, blocks, partial, docs, messages, pass_idx=pass_idx)
         for layer in layers[self.core.stop :]:
             blocks, partial = self._run_layer(layer, blocks, partial, docs)
         hidden = self.norm(block_attn_res(blocks, partial, self.output_query()))

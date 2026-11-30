@@ -139,6 +139,10 @@ class BaseReplayManager:
                 for val in vars(module).values():
                     if isinstance(val, Replay):
                         live_ids.add(id(val))
+                    elif isinstance(val, (list, tuple)):
+                        for item in val:
+                            if isinstance(item, Replay):
+                                live_ids.add(id(item))
         if not live_ids:
             return len(self.replays), 0
         before = len(self.replays)
@@ -280,6 +284,41 @@ class BaseReplayManager:
 
         module.register_forward_pre_hook(pre_forward_hook)
         return replay
+
+    def register_looped_to_module(
+        self,
+        module,
+        attr_name: str,
+        stream_indices: list[int],
+        pass_getter: Callable[[], int],
+    ) -> list[Replay]:
+        """Register one or more Replay streams on a module visited across looped passes.
+
+        When ``len(stream_indices) == 1`` this delegates to :meth:`register_to_module`. When a
+        physical layer runs multiple passes (e.g. Inkling2 looped core), each pass gets its own
+        ``Replay`` stream and the pre-forward hook selects ``replays[pass_getter()]`` so both
+        forward and activation-checkpointed reverse-order backward recompute bind to the exact
+        pass stream.
+        """
+        if not self.enabled:
+            return []
+        if len(stream_indices) == 1:
+            replay = self.register_to_module(module, attr_name, stream_idx=stream_indices[0])
+            return [replay] if replay is not None else []
+        replays = tuple(self.create_replay(stream_idx=s) for s in stream_indices)
+        setattr(module, attr_name, replays)
+        manager = self
+
+        def pre_forward_hook(*args, **kwargs):
+            pass_idx = pass_getter()
+            if not (0 <= pass_idx < len(replays)):
+                raise IndexError(
+                    f"looped routing replay pass_idx={pass_idx} out of range for {len(replays)} registered streams"
+                )
+            manager.set_current(replays[pass_idx])
+
+        module.register_forward_pre_hook(pre_forward_hook)
+        return list(replays)
 
     def check_replay_result(self, old_topk_fn, scores, topk, top_indices, *args, **kwargs):
         """

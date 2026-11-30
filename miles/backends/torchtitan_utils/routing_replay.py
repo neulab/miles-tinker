@@ -28,6 +28,53 @@ def _replay_expert_selection(router: nn.Module) -> None:
 _INSTALLED_ATTR = "_miles_replay_installed"
 
 _initializing: dict | None = None
+_active_loop_pass: int = 0
+
+
+def _get_active_loop_pass() -> int:
+    return _active_loop_pass
+
+
+@contextlib.contextmanager
+def loop_pass(pass_idx: int):
+    """Bind the active looped-core pass index for router pre-forward hooks (forward and AC backward recompute)."""
+    global _active_loop_pass
+    prev = _active_loop_pass
+    _active_loop_pass = pass_idx
+    try:
+        yield
+    finally:
+        _active_loop_pass = prev
+
+
+def _router_stream_indices(part: nn.Module, layer_idx: int) -> list[int]:
+    """Execution-order stream indices for a physical decoder layer's router.
+
+    Non-looped models return ``[layer_idx]``. Looped-core models (e.g. ``Inkling2Model`` with
+    ``core = range(core_start, core_end)`` and ``num_passes > 1``) map prelude layers to
+    ``0..core_start-1``, core pass ``p`` layers to ``core_start + p*core_len + (layer_idx - core_start)``,
+    and postlude layers to ``core_start + num_passes*core_len + (layer_idx - core_end)``.
+    """
+    core = getattr(part, "core", None)
+    num_passes = getattr(part, "num_passes", 1)
+    if not isinstance(core, range) or num_passes <= 1:
+        return [layer_idx]
+    core_len = core.stop - core.start
+    if layer_idx < core.start:
+        return [layer_idx]
+    if layer_idx < core.stop:
+        offset = layer_idx - core.start
+        return [core.start + p * core_len + offset for p in range(num_passes)]
+    return [core.start + num_passes * core_len + (layer_idx - core.stop)]
+
+
+def router_num_streams(model_parts: list[nn.Module]) -> int:
+    """Total effective MoE router visits (streams) across ``model_parts``."""
+    return sum(
+        len(_router_stream_indices(part, layer_idx))
+        for part in model_parts
+        for layer_idx, _ in _part_routers(part)
+    )
 
 
 def _part_routers(part: nn.Module) -> list[tuple[int, nn.Module]]:
@@ -69,19 +116,27 @@ def install(model_parts: list[nn.Module]) -> int:
             "R3 applies to MoE models only"
         )
 
+    all_stream_indices: list[int] = []
+    num_physical_routers = 0
     for part, routers in zip(model_parts, part_routers, strict=True):
-        replays = []
+        replays: list[Replay] = []
         for layer_idx, router in routers:
             _replay_expert_selection(router)
-            replays.append(routing_replay_manager.register_to_module(router, "routing_replay", stream_idx=layer_idx))
+            stream_indices = _router_stream_indices(part, layer_idx)
+            layer_replays = routing_replay_manager.register_looped_to_module(
+                router, "routing_replay", stream_indices, _get_active_loop_pass
+            )
+            replays.extend(layer_replays)
+            all_stream_indices.extend(stream_indices)
+            num_physical_routers += 1
         _bracket_real_forward(part, replays)
         setattr(part, _INSTALLED_ATTR, True)
 
-    indices = [layer_idx for routers in part_routers for layer_idx, _ in routers]
     logger.info(
-        f"[titan routing_replay] registered {len(indices)} MoE layers (global indices {min(indices)}..{max(indices)})"
+        f"[titan routing_replay] registered {len(all_stream_indices)} MoE layer visits across "
+        f"{num_physical_routers} physical routers (streams {min(all_stream_indices)}..{max(all_stream_indices)})"
     )
-    return len(indices)
+    return len(all_stream_indices)
 
 
 def _is_installed(model_parts: list[nn.Module]) -> bool:

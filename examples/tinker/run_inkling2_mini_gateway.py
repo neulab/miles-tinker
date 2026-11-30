@@ -40,6 +40,10 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     # Disaggregated topology: actor_num_nodes train (TorchTitan FSDP + EP),
     # remaining nodes serve TP1 SGLang engines.
+    # For 4x 8-GPU AMD MI355X (288 GB) nodes running long-horizon agentic RL
+    # (e.g. mixed-v4 128K), 3 rollout nodes (24x TP1) : 1 train node (8x FSDP+EP8)
+    # is recommended; set actor_num_nodes=2, rollout_num_gpus=16 for 2:2.
+    hardware: str = "cuda"  # "cuda" or "rocm" (AMD MI300X/MI355X)
     num_gpus_per_node: int = 8
     actor_num_nodes: int = 1
     actor_num_gpus_per_node: int = 8
@@ -48,8 +52,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     # TorchTitan parallelism and training knobs (128K context by default; SGLang
     # adds a 6-token margin so 131066 -> 131072, matching Muse-Glimmer-30B).
+    # Inkling2 on TorchTitan supports FSDP (dp_shard / dp_replicate) + EP;
+    # TP, PP, and CP must stay 1.
     ep: int = 8
     cp: int = 1
+    dp_replicate_size: int = 1
     context_len: int = 131066
     max_tokens_per_gpu: int = 131067
     max_tokens_per_datum: int | None = None
@@ -67,9 +74,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
     pause_generation_mode: str = "retract"
     update_weight_buffer_size: int = 512 * 1024 * 1024
 
-    # Sampling engines.
-    sglang_mem_fraction_static: float = 0.80
-    sglang_attention_backend: str = "fa4"
+    # Sampling engines (None = hardware-aware default: fa4 on cuda, triton on rocm).
+    sglang_mem_fraction_static: float | None = None
+    sglang_attention_backend: str | None = None
+    sglang_moe_runner_backend: str | None = None
+    sglang_disable_custom_all_reduce: bool | None = None
     sglang_page_size: int = 128
     sglang_chunked_prefill_size: int = 8192
     sglang_max_running_requests: int = 256
@@ -80,6 +89,15 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     def __post_init__(self):
         assert self.mode == "full", f"Inkling-2-Mini gateway currently supports --mode full only, got {self.mode!r}"
+        assert self.hardware in ("cuda", "rocm"), f"--hardware must be 'cuda' or 'rocm', got {self.hardware!r}"
+        if self.sglang_attention_backend is None:
+            self.sglang_attention_backend = "triton" if self.hardware == "rocm" else "fa4"
+        if self.sglang_moe_runner_backend is None and self.hardware == "rocm":
+            self.sglang_moe_runner_backend = "triton"
+        if self.sglang_disable_custom_all_reduce is None:
+            self.sglang_disable_custom_all_reduce = self.hardware == "rocm"
+        if self.sglang_mem_fraction_static is None:
+            self.sglang_mem_fraction_static = 0.85 if self.hardware == "rocm" else 0.80
         if self.hf_checkpoint is None:
             self.hf_checkpoint = f"{self.model_dir}/Inkling-2-Mini-bf16"
         if self.checkpoint_root is None:
@@ -87,7 +105,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.max_tokens_per_datum is None:
             self.max_tokens_per_datum = self.context_len + 1
         if self.unit_token_budget is None:
-            self.unit_token_budget = self.max_tokens_per_datum * 10
+            train_gpus = self.actor_num_nodes * self.actor_num_gpus_per_node
+            self.unit_token_budget = max(self.max_tokens_per_datum * 10, self.max_tokens_per_gpu * train_gpus)
 
 
 @app.command()
@@ -126,6 +145,7 @@ def serve(args: ScriptArgs):
         f"--seq-length {titan_seq_len} "
         f"--expert-model-parallel-size {args.ep} "
         f"--context-parallel-size {args.cp} "
+        f"--dp-replicate-size {args.dp_replicate_size} "
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {args.max_tokens_per_gpu} "
         "--tinker-train-mode full "
@@ -157,6 +177,8 @@ def serve(args: ScriptArgs):
         f"--sglang-mem-fraction-static {args.sglang_mem_fraction_static} "
         f"--sglang-context-length {sglang_ctx} "
         f"--sglang-attention-backend {args.sglang_attention_backend} "
+        f"{f'--sglang-moe-runner-backend {args.sglang_moe_runner_backend} ' if args.sglang_moe_runner_backend else ''}"
+        f"{'--sglang-disable-custom-all-reduce ' if args.sglang_disable_custom_all_reduce else ''}"
         f"--sglang-page-size {args.sglang_page_size} "
         "--sglang-bf16-gemm-backend torch "
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
