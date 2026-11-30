@@ -337,6 +337,11 @@ class Inkling2Model(Decoder):
         hidden = self.norm(block_attn_res(blocks, partial, self.output_query()))
         if self._skip_lm_head:
             return hidden
-        logits = self.lm_head(hidden)[..., : self.unpadded_vocab_size]
+        logits = self.lm_head(hidden)
+        from miles.backends.training_utils.loss.hub import fused_lm_head
+
+        if fused_lm_head.is_active():
+            return logits
+        logits = logits[..., : self.unpadded_vocab_size]
         cap = self.final_logit_softcapping
         return cap * torch.tanh(logits / cap) if cap else logits

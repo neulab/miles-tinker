@@ -227,6 +227,20 @@ RUN rm -rf /usr/lib/python3/dist-packages/jwt /usr/lib/python3/dist-packages/PyJ
 # Both supported ROCm variants use Ubuntu 24.04 with glibc>=2.39.
 RUN pip install "nvidia-resiliency-ext~=0.6.0"
 
+# Optional TorchTitan backend (v0.4.0) + Tinker SDK; --no-deps keeps ROCm torch untouched.
+ARG INSTALL_TORCHTITAN=1
+ARG TORCHTITAN_REPO=pytorch/torchtitan
+ARG TORCHTITAN_COMMIT=45e33cd413b64cb37a7840cfd3c9765d3c639ae1
+RUN if [ "${INSTALL_TORCHTITAN}" = "1" ]; then \
+      git clone https://github.com/${TORCHTITAN_REPO}.git /root/torchtitan && \
+      cd /root/torchtitan && git checkout -f ${TORCHTITAN_COMMIT} && \
+      pip install --no-deps -e . && \
+      pip install "spmd_types==0.3.1" "torch_remat==0.2.2" "torch_checkpointing==0.1.1" "grain==0.2.18" "tinker>=0.40.1" && \
+      pip install --no-deps "attn-gym==0.0.17"; \
+    else \
+      echo "[torchtitan] skipped (INSTALL_TORCHTITAN=${INSTALL_TORCHTITAN})"; \
+    fi
+
 # Pin the CLI stack (typer/click) for huggingface_hub / Ray compatibility.
 RUN pip install "typer==0.25.1" "click==8.2.1"
 

@@ -62,6 +62,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
     max_tokens_per_datum: int | None = None
     unit_token_budget: int | None = None
     row_norm_projection: bool = True
+    fused_lm_head: bool = True
+    fused_lm_head_chunk_size: int = 1024
     optimizer: str = "adam"
     lr: float = 1e-6
 
@@ -129,8 +131,8 @@ def serve(args: ScriptArgs):
     print(
         f"[run] inkling2-mini tinker gateway (torchtitan full-FT): "
         f"{args.actor_num_nodes}x{args.actor_num_gpus_per_node} train + {args.rollout_num_gpus} rollout GPUs, "
-        f"ctx={args.context_len}, topk={args.rollout_top_logprobs_num}, r3={args.r3}, "
-        f"port={args.tinker_port}, checkpoints={args.checkpoint_root}"
+        f"ctx={args.context_len}, fused_lm_head={args.fused_lm_head}, topk={args.rollout_top_logprobs_num}, "
+        f"r3={args.r3}, port={args.tinker_port}, checkpoints={args.checkpoint_root}"
     )
 
     # SGLang refuses the final 6 positions of its context to prompts (131066 + 6 = 131072),
@@ -150,6 +152,12 @@ def serve(args: ScriptArgs):
         f"--max-tokens-per-gpu {args.max_tokens_per_gpu} "
         "--tinker-train-mode full "
         f"{'--titan-row-norm-projection ' if args.row_norm_projection else ''}"
+    )
+
+    head_args = (
+        f"--fused-lm-head-logprobs --fused-lm-head-chunk-size {args.fused_lm_head_chunk_size} "
+        if args.fused_lm_head
+        else ""
     )
 
     ckpt_args = f"--hf-checkpoint {args.hf_checkpoint} --model-name inkling2 "
@@ -199,7 +207,7 @@ def serve(args: ScriptArgs):
     )
 
     train_args = (
-        f"{ckpt_args} {train_backend_args} {tinker_args} {topk_args} {r3_args} "
+        f"{ckpt_args} {train_backend_args} {head_args} {tinker_args} {topk_args} {r3_args} "
         f"{optimizer_args} {sglang_args} {update_weight_args} {topology_args} {args.extra_args} "
     )
 

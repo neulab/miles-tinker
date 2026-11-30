@@ -1042,7 +1042,12 @@ def calculate_log_probs_and_entropy(
         assert not true_on_policy, "the fused lm head does not support --true-on-policy-mode"
         assert sampling_mask is None, "the fused lm head does not support sampling masks"
         log_prob = fused_lm_head.target_logprobs(
-            logits, tokens, tp_group, temperature=temperature, chunk_size=fused_lm_head.chunk_size()
+            logits,
+            tokens,
+            tp_group,
+            temperature=temperature,
+            chunk_size=fused_lm_head.chunk_size(),
+            vocab_size=vocab_size,
         )
         return log_prob.unsqueeze(-1), None
 

@@ -33,6 +33,7 @@ from miles.backends.megatron_utils import tinker_perf
 from miles.backends.training_utils.checkpoint.adapter.adapter_state import is_rank0
 from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir, write_adapter_dir
 from miles.backends.training_utils.data.rollout import get_batch, get_data_iterator
+from miles.backends.training_utils.loss.hub import fused_lm_head
 from miles.backends.training_utils.loss.objective import loss_function
 from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.tinker_numerics import finite_per_datum_reports
@@ -185,6 +186,7 @@ def forward_backward(
     try:
         with (
             routing_replay.stage(stage),
+            fused_lm_head.maybe_activate(args, trainer.model_parts),
             timer(tinker_perf.ACTOR_TRAIN_TIMER) if not forward_only else nullcontext(),
         ):
             if forward_only:

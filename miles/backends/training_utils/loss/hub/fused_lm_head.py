@@ -158,6 +158,7 @@ def _chunk_logprob_statistics(
     temperature: float,
     tp_group: Any | None,
     vocab_start: int,
+    vocab_size: int | None = None,
     need_target: bool,
     transform: LogitTransform = IDENTITY,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | float | None]:
@@ -168,13 +169,17 @@ def _chunk_logprob_statistics(
     if temperature != 1.0:
         scaled_logits.div_(temperature)
 
+    local_vocab = weight.shape[0]
+    if vocab_size is not None and vocab_start + local_vocab > vocab_size:
+        padded = torch.arange(local_vocab, device=hidden.device) + vocab_start >= vocab_size
+        scaled_logits.masked_fill_(padded, -torch.inf)
+
     global_max = scaled_logits.amax(dim=-1)
     _all_reduce_(global_max, dist.ReduceOp.MAX, tp_group)
     shifted_logits = scaled_logits.sub_(global_max.unsqueeze(-1))
 
     selected = None
     if need_target:
-        local_vocab = weight.shape[0]
         local_labels = labels - vocab_start
         target_is_local = (local_labels >= 0) & (local_labels < local_vocab)
         safe_labels = local_labels.masked_fill(~target_is_local, 0)
@@ -216,6 +221,7 @@ class _VocabParallelFusedLinearLogprobs(torch.autograd.Function):
         tp_group: Any | None,
         chunk_size: int,
         transform: LogitTransform,
+        vocab_size: int | None = None,
     ) -> torch.Tensor:
         flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
         flat_labels = labels.reshape(-1)
@@ -232,6 +238,7 @@ class _VocabParallelFusedLinearLogprobs(torch.autograd.Function):
                 temperature=temperature,
                 tp_group=tp_group,
                 vocab_start=vocab_start,
+                vocab_size=vocab_size,
                 need_target=True,
                 transform=transform,
             )
@@ -244,6 +251,7 @@ class _VocabParallelFusedLinearLogprobs(torch.autograd.Function):
         ctx.tp_group = tp_group
         ctx.chunk_size = chunk_size
         ctx.vocab_start = vocab_start
+        ctx.vocab_size = vocab_size
         ctx.transform = transform
         return output.reshape(labels.shape)
 
@@ -271,6 +279,7 @@ class _VocabParallelFusedLinearLogprobs(torch.autograd.Function):
                 temperature=ctx.temperature,
                 tp_group=ctx.tp_group,
                 vocab_start=ctx.vocab_start,
+                vocab_size=ctx.vocab_size,
                 need_target=False,
                 transform=ctx.transform,
             )
@@ -298,7 +307,7 @@ class _VocabParallelFusedLinearLogprobs(torch.autograd.Function):
 
         if hidden_grad is not None:
             hidden_grad = hidden_grad.reshape_as(hidden_states)
-        return hidden_grad, _finish_weight_grad(ctx, weight_grad), None, None, None, None, None
+        return hidden_grad, _finish_weight_grad(ctx, weight_grad), None, None, None, None, None, None
 
 
 def _finish_weight_grad(ctx, weight_grad: torch.Tensor | None) -> torch.Tensor | None:
@@ -321,6 +330,7 @@ def vocab_parallel_fused_linear_logprobs(
     *,
     temperature: float = 1.0,
     tp_group: Any | None = None,
+    vocab_size: int | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     transform: LogitTransform = IDENTITY,
 ) -> torch.Tensor:
@@ -346,8 +356,22 @@ def vocab_parallel_fused_linear_logprobs(
         raise ValueError(f"temperature must be positive, got {temperature}")
     if labels.dtype != torch.long:
         raise TypeError(f"labels must have dtype torch.long, got {labels.dtype}")
+    resolved_vocab_size: int | None = None
+    if vocab_size is not None:
+        tp_size, _ = _tp_world_size_and_rank(tp_group)
+        full_vocab = weight.shape[0] * tp_size
+        resolved_vocab_size = int(vocab_size)
+        if not 0 < resolved_vocab_size <= full_vocab:
+            raise ValueError(f"vocab_size={resolved_vocab_size} outside (0, {full_vocab}]")
     return _VocabParallelFusedLinearLogprobs.apply(
-        hidden_states, weight, labels, float(temperature), tp_group, int(chunk_size), transform
+        hidden_states,
+        weight,
+        labels,
+        float(temperature),
+        tp_group,
+        int(chunk_size),
+        transform,
+        resolved_vocab_size,
     )
 
 
@@ -586,6 +610,7 @@ class HeadState:
     fused_forward_calls: int = 0
     chunk_size: int = DEFAULT_CHUNK_SIZE
     transform: LogitTransform = IDENTITY
+    vocab_size: int | None = None
 
 
 _ACTIVE: contextvars.ContextVar[HeadState | None] = contextvars.ContextVar("miles_active_fused_lm_head", default=None)
@@ -615,6 +640,8 @@ def _find_output_layer(model_chunks: Iterable[Any]) -> tuple[Any, Any] | None:
         model = _unwrap_model_chunk(wrapped_model)
         output_layer = getattr(model, "output_layer", None)
         if output_layer is None:
+            output_layer = getattr(model, "lm_head", None)
+        if output_layer is None:
             missing_post_process_head |= bool(getattr(model, "post_process", False))
             continue
         candidates.append((model, output_layer))
@@ -627,9 +654,11 @@ def _find_output_layer(model_chunks: Iterable[Any]) -> tuple[Any, Any] | None:
     return candidates[0]
 
 
-def _check_head_supported(model: Any, output_layer: Any) -> None:
+def _check_head_supported(model: Any, output_layer: Any, *, is_torchtitan: bool = False) -> None:
     if getattr(output_layer, "bias", None) is not None:
         raise RuntimeError("the fused lm head does not support an lm-head bias")
+    if is_torchtitan:
+        return
     if bool(getattr(output_layer, "gather_output", False)):
         raise RuntimeError("the fused lm head requires vocab-parallel (ungathered) lm-head output")
     if bool(getattr(output_layer, "disable_grad_reduce", False)):
@@ -648,8 +677,11 @@ def _check_head_supported(model: Any, output_layer: Any) -> None:
 _PLAIN_HEAD_FORWARDS = (
     "megatron.core.tensor_parallel.layers.ColumnParallelLinear",
     "megatron.core.transformer.linear_cross_entropy.LinearCrossEntropyModule",
+    "torch.nn.modules.linear.Linear",
+    "torchtitan.models.common.linear.Linear",
 )
 _MUSE_HEAD_FORWARDS = ("megatron.bridge.models.muse_glimmer.modeling_muse_glimmer.MuseGlimmerOutputLayerMixin",)
+_INKLING2_HEAD_FORWARDS = ("miles.backends.torchtitan_utils.models.inkling2.model.Fp32OutLinear",)
 
 
 def _forward_owner(output_layer: Any) -> type | None:
@@ -657,7 +689,7 @@ def _forward_owner(output_layer: Any) -> type | None:
     return next((cls for cls in type(output_layer).__mro__ if "forward" in vars(cls)), None)
 
 
-def output_transform(output_layer: Any) -> LogitTransform:
+def output_transform(output_layer: Any, model: Any | None = None) -> LogitTransform:
     """What the head's ``forward`` does after the projection, which the fused path must reproduce.
 
     Raises for a head class it does not know: bypassing such a forward would score a different distribution
@@ -666,11 +698,16 @@ def output_transform(output_layer: Any) -> LogitTransform:
     owner = _forward_owner(output_layer)
     name = None if owner is None else f"{owner.__module__}.{owner.__qualname__}"
     if owner is None or name in _PLAIN_HEAD_FORWARDS:
+        if getattr(output_layer, "bias", None) is not None:
+            raise RuntimeError("the fused lm head does not support an lm-head bias")
         return IDENTITY
     if name in _MUSE_HEAD_FORWARDS:
         config = output_layer.config
         softcap = getattr(config, "final_logit_softcapping", None)
         return LogitTransform(multiplier=float(config.output_multiplier), softcap=float(softcap) if softcap else None)
+    if name in _INKLING2_HEAD_FORWARDS:
+        softcap = getattr(model, "final_logit_softcapping", None) if model is not None else None
+        return LogitTransform(multiplier=1.0, softcap=float(softcap) if softcap else None)
     raise RuntimeError(
         f"the fused lm head does not know what {name}.forward does after the projection, so it cannot reproduce it; "
         "train with --no-fused-lm-head (the standard head), or teach fused_lm_head.output_transform this head"
@@ -683,11 +720,11 @@ def install(
     copy_to_tp_region: Callable[..., torch.Tensor] | None = None,
     gather_from_sp_region: Callable[..., torch.Tensor] | None = None,
 ) -> HeadState | None:
-    """Wrap the one local Megatron lm head so it can be bypassed under :func:`activate`.
+    """Wrap the one local Megatron or TorchTitan lm head so it can be bypassed under :func:`activate`.
 
     Returns ``None`` on pipeline ranks without a post-process chunk. Idempotent:
     a second call returns the installed state. Outside an activation the
-    wrapper calls the original ``ColumnParallelLinear.forward`` unchanged.
+    wrapper calls the original forward unchanged.
     """
     found = _find_output_layer(model_chunks)
     if found is None:
@@ -696,8 +733,46 @@ def install(
     existing = getattr(output_layer, _STATE_ATTRIBUTE, None)
     if existing is not None:
         return existing
-    _check_head_supported(model, output_layer)
-    transform = output_transform(output_layer)
+    is_torchtitan = getattr(model, "output_layer", None) is None
+    _check_head_supported(model, output_layer, is_torchtitan=is_torchtitan)
+    transform = output_transform(output_layer, model=model)
+
+    original_forward = output_layer.forward
+    if is_torchtitan:
+        unpadded = getattr(model, "unpadded_vocab_size", None)
+        vocab_size = int(unpadded) if unpadded is not None else None
+        state = HeadState(
+            output_layer=output_layer,
+            original_forward=original_forward,
+            tp_group=None,
+            transform=transform,
+            vocab_size=vocab_size,
+        )
+
+        def _torchtitan_conditional_forward(layer_self, input_: torch.Tensor, *args, **kwargs):
+            if _ACTIVE.get() is not state:
+                return original_forward(input_, *args, **kwargs)
+            if args or kwargs:
+                raise RuntimeError(
+                    f"unsupported lm_head arguments while the fused lm head is active: "
+                    f"args={len(args)}, kwargs={sorted(kwargs)}"
+                )
+            active_weight = layer_self.weight
+            if active_weight is None:
+                raise RuntimeError("the TorchTitan lm head did not supply its output weight")
+            state.active_weight = active_weight
+            state.fused_forward_calls += 1
+            return input_
+
+        output_layer.forward = MethodType(_torchtitan_conditional_forward, output_layer)
+        setattr(output_layer, _STATE_ATTRIBUTE, state)
+        logger.info(
+            "fused lm head installed on TorchTitan %s (vocab_size=%s, output transform %s)",
+            type(output_layer).__name__,
+            vocab_size,
+            transform,
+        )
+        return state
 
     if copy_to_tp_region is None or gather_from_sp_region is None:
         # Megatron is a runtime dependency of the trainer only; CPU tests inject fakes.
@@ -709,7 +784,6 @@ def install(
         copy_to_tp_region = copy_to_tp_region or copy_to_tensor_model_parallel_region
         gather_from_sp_region = gather_from_sp_region or gather_from_sequence_parallel_region
 
-    original_forward = output_layer.forward
     state = HeadState(
         output_layer=output_layer,
         original_forward=original_forward,
@@ -784,10 +858,15 @@ def maybe_activate(args: Namespace, model_chunks: Iterable[Any]) -> Iterator[Hea
     state = install(model_chunks)
     if state is not None:
         state.chunk_size = int(getattr(args, CHUNK_SIZE_ATTR, DEFAULT_CHUNK_SIZE))
-    # The optional Megatron hook routes MTP's own CE through this head as well.
-    from miles.backends.megatron_utils.tinker_mtp import loss_context
+    if bool(getattr(args, "enable_mtp_training", False)):
+        # The optional Megatron hook routes MTP's own CE through this head as well.
+        from miles.backends.megatron_utils.tinker_mtp import loss_context
 
-    with activate(state), loss_context(bool(getattr(args, "enable_mtp_training", False))):
+        mtp_ctx = loss_context(True)
+    else:
+        mtp_ctx = contextlib.nullcontext()
+
+    with activate(state), mtp_ctx:
         yield state
 
 
@@ -800,6 +879,15 @@ def chunk_size() -> int:
     return state.chunk_size if state is not None else DEFAULT_CHUNK_SIZE
 
 
+def _resolve_active_weight(state: HeadState) -> torch.Tensor:
+    if state.active_weight is None:
+        raise RuntimeError("the fused lm head is active but the output layer has not run yet")
+    weight = state.active_weight
+    if hasattr(weight, "full_tensor"):
+        weight = weight.full_tensor()
+    return weight
+
+
 def target_logprobs(
     hidden: torch.Tensor,
     tokens: torch.Tensor,
@@ -807,21 +895,22 @@ def target_logprobs(
     *,
     temperature: float,
     chunk_size: int,
+    vocab_size: int | None = None,
 ) -> torch.Tensor:
     """fp32 ``[R]`` log-probs of ``tokens`` given the TP-mapped hidden rows ``[R, H]`` of the active head."""
     state = _ACTIVE.get()
     if state is None:
         raise RuntimeError("target_logprobs needs an active fused lm head (activate/maybe_activate)")
-    if state.active_weight is None:
-        raise RuntimeError("the fused lm head is active but the output layer has not run yet")
+    weight = _resolve_active_weight(state)
     if tokens.dtype != torch.long:
         tokens = tokens.long()
     return vocab_parallel_fused_linear_logprobs(
         hidden,
-        state.active_weight,
+        weight,
         tokens,
         temperature=temperature,
         tp_group=tp_group,
+        vocab_size=state.vocab_size if vocab_size is None else vocab_size,
         chunk_size=chunk_size,
         transform=state.transform,
     )
@@ -840,15 +929,14 @@ def selected_logprobs(
     state = _ACTIVE.get()
     if state is None:
         raise RuntimeError("selected_logprobs needs an active fused lm head (activate/maybe_activate)")
-    if state.active_weight is None:
-        raise RuntimeError("the fused lm head is active but the output layer has not run yet")
+    weight = _resolve_active_weight(state)
     return vocab_parallel_fused_linear_selected_logprobs(
         hidden,
-        state.active_weight,
+        weight,
         token_ids,
         temperature=temperature,
         tp_group=tp_group,
-        vocab_size=vocab_size,
+        vocab_size=state.vocab_size if vocab_size is None else vocab_size,
         chunk_size=state.chunk_size if chunk_size is None else int(chunk_size),
         transform=state.transform,
     )
