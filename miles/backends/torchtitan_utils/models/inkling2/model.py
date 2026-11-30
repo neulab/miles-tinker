@@ -2,10 +2,10 @@ import re
 from dataclasses import dataclass
 
 import torch
+import torch_remat as remat
 from torch import nn
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy, fully_shard
 from torch.distributed.tensor import DTensor
-from torch.utils.checkpoint import checkpoint
 from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
@@ -224,6 +224,9 @@ class Inkling2Model(Decoder):
         self.log_scaling_n_floor = config.log_scaling_n_floor
         self.log_scaling_alpha = config.log_scaling_alpha
         self.activation_checkpoint = config.activation_checkpoint
+        if self.activation_checkpoint:
+            for layer in self.layers.values():
+                layer.configure_remat_regions((), ())
         self._row_norm_targets: dict[str, torch.Tensor] = {}
 
     def _parallelize(self, parallelism_context: ParallelismContext) -> None:
@@ -294,6 +297,10 @@ class Inkling2Model(Decoder):
         if not (self.activation_checkpoint and torch.is_grad_enabled()):
             with loop_pass(pass_idx):
                 return layer(blocks, partial, docs, messages)
+        if not layer._remat_module_fqn and not any(
+            getattr(m, "_remat_module_fqn", "") for m in layer.modules()
+        ):
+            layer.configure_remat_regions((), ())
         count = len(blocks)
         bank = messages[1] if messages is not None else []
 
@@ -304,7 +311,11 @@ class Inkling2Model(Decoder):
                 new_blocks, new_partial = layer(blocks_, partial_, docs, messages_)
             return (new_partial, *new_blocks[count:])
 
-        new_partial, *appended = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
+        new_partial, *appended = remat.checkpoint(
+            region_name=f"layers.{layer.layer_id}.pass_{pass_idx}",
+            determinism_check="default",
+            preserve_rng_state=False,
+        )(run)(partial, *blocks, *bank)
         return [*blocks, *appended], new_partial
 
     def forward(

@@ -20,6 +20,7 @@ from argparse import Namespace
 from collections.abc import Iterator
 from contextlib import nullcontext
 from functools import partial
+import inspect
 import json
 import logging
 import math
@@ -253,8 +254,10 @@ def _clip_grad_norm(trainer, max_norm: float) -> float:
 
     if clip_fn is not None and hasattr(trainer, "parallelism"):
         pp_mesh = trainer.parallelism.get_optional_mesh("pp") if trainer.parallelism.pp_enabled else None
-        ep_enabled = bool(getattr(trainer.parallelism, "ep_enabled", False))
-        norm_tensor = clip_fn(params, effective_max, foreach=True, pp_mesh=pp_mesh, ep_enabled=ep_enabled)
+        clip_kwargs: dict[str, Any] = {"foreach": True, "pp_mesh": pp_mesh}
+        if "ep_enabled" in inspect.signature(clip_fn).parameters:
+            clip_kwargs["ep_enabled"] = bool(getattr(trainer.parallelism, "ep_enabled", False))
+        norm_tensor = clip_fn(params, effective_max, **clip_kwargs)
     else:
         norm_tensor = torch.nn.utils.clip_grad_norm_(params, effective_max)
     if hasattr(norm_tensor, "full_tensor"):

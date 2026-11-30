@@ -613,9 +613,12 @@ def test_inkling2_gateway_launcher_fused_lm_head_flags(monkeypatch):
     from examples.tinker import run_inkling2_mini_gateway as launcher
 
     captured: list[str] = []
-    monkeypatch.setattr(
-        launcher.U, "execute_train", lambda *, train_args, **_kw: captured.append(train_args), raising=False
-    )
+
+    class _FakeBackend:
+        def execute_train(self, *, train_args, **_kw):
+            captured.append(train_args)
+
+    monkeypatch.setattr(launcher.ScriptArgs, "create_backend", lambda self: _FakeBackend())
 
     args_on = launcher.ScriptArgs()
     assert args_on.fused_lm_head is True

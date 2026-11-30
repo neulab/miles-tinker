@@ -213,8 +213,9 @@ def serve(args: ScriptArgs):
     )
 
     env_vars = {"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python"}
-    if "MILES_RAY_HEAD_FIRST" in os.environ:
-        env_vars["MILES_RAY_HEAD_FIRST"] = os.environ["MILES_RAY_HEAD_FIRST"]
+    for key in ("MILES_RAY_HEAD_FIRST", "MILES_INFERENCE_PYTHON"):
+        if key in os.environ:
+            env_vars[key] = os.environ[key]
     for pair in args.extra_env_vars.split():
         if "=" in pair:
             k, v = pair.split("=", 1)

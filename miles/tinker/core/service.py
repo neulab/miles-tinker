@@ -3,6 +3,7 @@
 The trainer lock serializes trainer calls across dispatch, model creation, and lease expiry."""
 
 import asyncio
+import inspect
 import logging
 import math
 import os
@@ -107,9 +108,12 @@ class TinkerService:
         # the token handed out per checkpoint commit, so repeated requests reuse it; a replaced one lives to its expiry
         self._download_tokens: dict[tuple[str, str, str], str] = {}
 
-    def health_problem(self) -> str | None:
+    async def health_problem(self) -> str | None:
         health_fn = getattr(self.backend, "health_problem", None)
-        return health_fn() if health_fn is not None else None
+        if health_fn is None:
+            return None
+        res = health_fn()
+        return await res if inspect.isawaitable(res) else res
 
     async def run(self) -> None:
         await self._expire_checkpoints()

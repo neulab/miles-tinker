@@ -109,6 +109,9 @@ class TrainerController:
     def _cells(self) -> list[TrainerCell]:
         return sorted(self._cells_by_id.values(), key=lambda cell: cell.cell_index)
 
+    def has_alive_cell(self) -> bool:
+        return any(cell.is_alive for cell in self._cells)
+
     def has_errored_cell(self) -> bool:
         return any(cell.is_errored for cell in self._cells)
 

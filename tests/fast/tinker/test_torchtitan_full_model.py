@@ -353,3 +353,16 @@ def test_multi_optimizer_save_load_and_routing_replay(tmp_path, monkeypatch):
     titan_full.load_state(trainer, str(written.path), load_optimizer=True)
     assert len(opt_muon_like.state) == 1 and len(opt_adamw.state) == 1
 
+
+def test_clip_grad_norm_handles_torchtitan_without_ep_enabled():
+    pytest.importorskip("torchtitan")
+    trainer = _FakeTitanTrainer()
+    trainer.parallelism = SimpleNamespace(
+        pp_enabled=False,
+        ep_enabled=True,
+        get_optional_mesh=lambda _name: None,
+    )
+    trainer.part.head.weight.grad = torch.ones_like(trainer.part.head.weight)
+    norm = titan_full._clip_grad_norm(trainer, max_norm=1.0)
+    assert norm > 0.0
+

@@ -50,6 +50,8 @@ def _accept_unset_param_dtype_override() -> None:
 def _patch_fsdp2_grad_accumulation_attr_error() -> None:
     from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 
+    if not hasattr(FSDPParam, "to_accumulated_grad_if_needed"):
+        return
     if "getattr" in inspect.getsource(FSDPParam.to_accumulated_grad_if_needed):
         return
 

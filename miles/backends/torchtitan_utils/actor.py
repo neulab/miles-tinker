@@ -156,7 +156,9 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
     def _compile_warmup(self) -> None:
         """Compile the first step's programs on a synthetic batch, before the engines are up."""
         start = time.monotonic()
-        num_samples = self.args.backend.global_batch_size // get_parallel_state().effective_dp.size
+        dp_size = get_parallel_state().effective_dp.size
+        global_batch_size = self.args.backend.global_batch_size or dp_size
+        num_samples = max(global_batch_size // dp_size, 1)
         # the engine's rows: a stream per effective MoE layer visit (e.g. 48 for looped Inkling2), top-k wide
         routed_experts_shape = (
             (router_num_streams(self.model_parts), router_top_k(self.model_parts))

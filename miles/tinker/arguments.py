@@ -1,11 +1,25 @@
 import logging
+import os
+import secrets
 
 from miles.utils.lora.hf_lora_targets import LORA_TARGET_GROUPS, parse_lora_targets
 
 logger = logging.getLogger(__name__)
 
 
+def _ensure_sglang_admin_api_key(args) -> None:
+    """SGLang's ADMIN_FORCE routes (weight updates, pause/continue, LoRA load) return 403 unless
+    the server is started with ``--admin-api-key``; generate an ephemeral internal token when unset."""
+    if (
+        hasattr(args, "sglang_admin_api_key")
+        and not args.sglang_admin_api_key
+        and not getattr(args, "rollout_external", False)
+    ):
+        args.sglang_admin_api_key = os.environ.get("SGLANG_ADMIN_API_KEY") or secrets.token_hex(16)
+
+
 def configure_tinker_args(args):
+    _ensure_sglang_admin_api_key(args)
     if getattr(args, "tinker_train_mode", "lora") == "full":
         assert args.train_backend in (
             "megatron",

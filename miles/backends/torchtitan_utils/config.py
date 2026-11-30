@@ -328,6 +328,10 @@ def _parallelism_config(args: TrainerConfig) -> ParallelismConfig:
 
 
 def _num_pipeline_microbatches(args: TrainerConfig) -> int:
+    if args.backend.global_batch_size is None:
+        if args.backend.pipeline_model_parallel_size > 1:
+            raise ValueError("--global-batch-size is required under pipeline parallelism")
+        return 1
     model_parallel_size = (
         args.backend.tensor_model_parallel_size
         * args.backend.pipeline_model_parallel_size

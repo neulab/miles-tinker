@@ -191,7 +191,7 @@ async def test_miles_backend_handleless_r3_and_topk_score_centering(monkeypatch)
         def __init__(self):
             self.alive = True
 
-        def has_alive_cell(self):
+        async def has_alive_cell(self):
             return self.alive
 
     trainer = _FakeTrainer()
@@ -207,9 +207,9 @@ async def test_miles_backend_handleless_r3_and_topk_score_centering(monkeypatch)
         deterministic_inference=True,
     )
     assert backend.uses_tenant_caches is True
-    assert backend.health_problem() is None
+    assert await backend.health_problem() is None
     trainer.alive = False
-    assert "trainer is dead" in backend.health_problem()
+    assert "trainer is dead" in (await backend.health_problem())
 
     sample_params = tinker_types.SamplingParams(max_tokens=4).model_dump()
     res1 = await backend.sample(
@@ -306,3 +306,48 @@ async def test_miles_backend_handleless_r3_and_topk_score_centering(monkeypatch)
     captured_train_data.clear()
     await backend.forward_backward(3, [(0, uncached)], "score_centering", {})
     assert np.all(captured_train_data["rollout_routed_experts"][0] == UNCOVERED)
+
+
+@pytest.mark.asyncio
+async def test_push_base_weights_forwards_failed_cell_ids():
+    class _Info:
+        snapshot_cell_id_to_hashes = {"cell-0": "h0", "cell-1": "h1"}
+
+    class _Output:
+        failed_cell_ids = ("cell-1",)
+
+    class _Trainer:
+        async def update_weights(self, *, info):
+            assert info is info_obj
+            return _Output()
+
+    class _InferenceController:
+        def __init__(self):
+            self.end_kwargs = None
+
+        async def start_update_weights(self):
+            return info_obj
+
+        async def abort_update_weights(self):
+            raise AssertionError("abort should not be called on success")
+
+        async def end_update_weights(self, *, snapshot_cell_id_to_hashes, failed_cell_ids):
+            self.end_kwargs = {
+                "snapshot_cell_id_to_hashes": snapshot_cell_id_to_hashes,
+                "failed_cell_ids": failed_cell_ids,
+            }
+
+    info_obj = _Info()
+    ic = _InferenceController()
+    backend = MilesBackend(
+        trainer=_Trainer(),
+        router_url="http://router",
+        lora_layout=None,
+        train_mode="full",
+        inference_controller=ic,
+    )
+    await backend._push_base_weights()
+    assert ic.end_kwargs == {
+        "snapshot_cell_id_to_hashes": {"cell-0": "h0", "cell-1": "h1"},
+        "failed_cell_ids": ("cell-1",),
+    }

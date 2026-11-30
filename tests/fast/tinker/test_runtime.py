@@ -329,15 +329,15 @@ async def test_a_full_mode_sampler_save_pushes_the_base_weights(tmp_path):
             calls.append("start")
             return SimpleNamespace(snapshot_cell_id_to_hashes={"cell": "hash"})
 
-        async def end_update_weights(self, snapshot_cell_id_to_hashes):
-            calls.append(("end", snapshot_cell_id_to_hashes))
+        async def end_update_weights(self, snapshot_cell_id_to_hashes, failed_cell_ids):
+            calls.append(("end", snapshot_cell_id_to_hashes, failed_cell_ids))
 
         async def abort_update_weights(self):
             calls.append("abort")
 
     async def update_weights(info):
         calls.append("update_weights")
-        return 7
+        return SimpleNamespace(failed_cell_ids=())
 
     backend = MilesBackend(
         SimpleNamespace(update_weights=update_weights),
@@ -353,7 +353,7 @@ async def test_a_full_mode_sampler_save_pushes_the_base_weights(tmp_path):
         tenant_digest=gateway_digest("tenant-a"),
         parametrization_fields={"base_model": "base", "lora_rank": 0, "lora_alpha": 0.0},
     )
-    assert calls == ["start", "update_weights", ("end", {"cell": "hash"})]
+    assert calls == ["start", "update_weights", ("end", {"cell": "hash"}, ())]
     assert json.loads((written.path / FULL_CHECKPOINT_META_FILENAME).read_text())["train_mode"] == "full"
 
 
@@ -366,7 +366,7 @@ async def test_a_failed_full_mode_push_aborts_the_weight_update(tmp_path):
         async def start_update_weights(self):
             return SimpleNamespace(snapshot_cell_id_to_hashes={})
 
-        async def end_update_weights(self, snapshot_cell_id_to_hashes):
+        async def end_update_weights(self, snapshot_cell_id_to_hashes, failed_cell_ids):
             calls.append("end")
 
         async def abort_update_weights(self):
@@ -447,3 +447,31 @@ def test_a_fused_modules_components_count_as_its_group():
     )
     flags = classify_lora_groups(("model.layers.0.linear_attn.in_proj_q",), gdn)
     assert flags == {"train_attn": True, "train_mlp": False, "train_unembed": False}
+
+
+def test_init_process_group_hides_default_pg_to_avoid_comm_split(monkeypatch):
+    from miles.utils import distributed_utils as du
+
+    sentinel_default = object()
+    seen_default_pg = []
+    seen_backends = []
+    fake_pg = object()
+
+    def fake_helper(*args, **kwargs):
+        seen_default_pg.append(du._world.default_pg)
+        seen_backends.append(str(args[3]))
+        return fake_pg, None
+
+    monkeypatch.setattr(du._world, "default_pg", sentinel_default)
+    monkeypatch.setattr(du, "_new_process_group_helper", fake_helper)
+    monkeypatch.setattr(du, "rendezvous", lambda *a, **kw: iter([(type("S", (), {"set_timeout": lambda *_: None})(), 0, 2)]))
+    monkeypatch.setattr(du, "PrefixStore", lambda name, store: store)
+
+    pg = du.init_process_group(backend="nccl", init_method="tcp://127.0.0.1:12345", world_size=2, rank=0, group_name="g")
+    try:
+        assert pg is fake_pg
+        assert seen_default_pg == [None]
+        assert seen_backends[0] in ("nccl", "nccl-legacy")
+        assert du._world.default_pg is sentinel_default
+    finally:
+        du._world.pg_group_ranks.pop(fake_pg, None)

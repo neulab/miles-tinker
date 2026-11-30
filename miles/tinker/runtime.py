@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+import inspect
 import json
 import logging
 import secrets
@@ -259,9 +260,13 @@ class MilesBackend:
     async def trainer_dead(self) -> bool:
         return await self.trainer.has_errored_cell()
 
-    def health_problem(self) -> str | None:
-        if self.trainer is not None and hasattr(self.trainer, "has_alive_cell") and not self.trainer.has_alive_cell():
-            return "the trainer is dead: a failed command took down every trainer cell; restart the gateway"
+    async def health_problem(self) -> str | None:
+        if self.trainer is not None and hasattr(self.trainer, "has_alive_cell"):
+            alive = self.trainer.has_alive_cell()
+            if inspect.isawaitable(alive):
+                alive = await alive
+            if not alive:
+                return "the trainer is dead: a failed command took down every trainer cell; restart the gateway"
         return None
 
     def sweep(self) -> None:
@@ -539,11 +544,14 @@ class MilesBackend:
     async def _push_base_weights(self) -> None:
         info = await self.inference_controller.start_update_weights()
         try:
-            await self.trainer.update_weights(info=info)
+            output = await self.trainer.update_weights(info=info)
         except BaseException:
             await self.inference_controller.abort_update_weights()
             raise
-        await self.inference_controller.end_update_weights(snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes)
+        await self.inference_controller.end_update_weights(
+            snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
+            failed_cell_ids=output.failed_cell_ids,
+        )
 
     # -------- sampling --------
 

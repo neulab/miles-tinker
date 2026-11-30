@@ -65,6 +65,17 @@ def init_process_group(
         init_method = "env://"
 
     if backend:
+        # PyTorch >=2.15 defaults backend="nccl" to ProcessGroupNCCL2 (eager ncclCommInitRank
+        # inside init_process_group), which deadlocks against lazy ProcessGroupNCCL peers
+        # (e.g. SGLang engines on PyTorch <=2.11 that only join NCCL on the first broadcast).
+        # Prefer "nccl-legacy" (classic lazy ProcessGroupNCCL) when available.
+        if str(backend).lower() == "nccl":
+            try:
+                Backend._ensure_backend_registered("nccl-legacy")
+                if "nccl-legacy" in Backend.backend_type_map:
+                    backend = "nccl-legacy"
+            except Exception:
+                pass
         backend = Backend(backend)
     else:
         backend = Backend("undefined")
@@ -86,16 +97,26 @@ def init_process_group(
     # https://github.com/pytorch/pytorch/commit/a0c7029a75628cd5fa8df83c0de0ea98ee7fd844
     # We need to determine the appropriate parameter name based on PyTorch version
     pg_options_param_name = "backend_options" if parse(torch.__version__) >= parse("2.6") else "pg_options"
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: pg_options},
-        timeout=timeout,
-    )
+    # This creates an independent process group over its own store (e.g. trainer rank 0 <->
+    # rollout engines), NOT a subgroup of the default world. In PyTorch >=2.15, when the
+    # default PG has bound_device_id set (as TorchTitan's init_distributed does),
+    # _new_process_group_helper otherwise sees is_initialized() and attempts ncclCommSplit
+    # on the default communicator, deadlocking because non-sender trainer ranks never split.
+    saved_default_pg = _world.default_pg
+    _world.default_pg = None
+    try:
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend,
+            store,
+            group_name=group_name,
+            **{pg_options_param_name: pg_options},
+            timeout=timeout,
+        )
+    finally:
+        _world.default_pg = saved_default_pg
 
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
 

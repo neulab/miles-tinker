@@ -168,3 +168,60 @@ def test_row_norm_projection_restores_the_norms_recorded_at_the_first_call(tmp_p
     torch.testing.assert_close(projected.norm(dim=-1), before["wq"])
     torch.testing.assert_close(experts.norm(dim=-1), before["experts"])
     assert torch.equal(untouched, untouched_after_step)
+
+
+def test_activation_checkpoint_retains_routing_decisions_across_backward(tmp_path, monkeypatch):
+    """Inkling2 AC uses torch_remat so MoE routing_decision (recompute=False) is saved, not recomputed."""
+    from miles.backends.torchtitan_utils.models.inkling2 import layers as inkling2_layers
+    from tests.fast.backends.inkling2_tiny import as_trained
+
+    def _cpu_relative_attention(q, k, v, rel, docs, *, window, scale):
+        # Simple differentiable CPU stand-in for flex_attention with identical output shapes/dtypes.
+        t, h, d = q.shape
+        out = (q.float() * scale).to(torch.float32) + 0.0 * k.float().sum() + 0.0 * v.float().sum() + 0.0 * rel.float().sum()
+        lse = q.float().sum(dim=-1)
+        return out, lse
+
+    monkeypatch.setattr(inkling2_layers, "relative_attention", _cpu_relative_attention)
+
+    _, model_no_ac = random_model(tmp_path / "no_ac")
+    model_no_ac = as_trained(model_no_ac).train()
+    model_no_ac.activation_checkpoint = False
+    model_no_ac._skip_lm_head = True
+
+    _, model_ac = random_model(tmp_path / "ac")
+    model_ac = as_trained(model_ac).train()
+    model_ac.load_state_dict(model_no_ac.state_dict())
+    model_ac.activation_checkpoint = True
+    model_ac._skip_lm_head = True
+
+    select_calls = 0
+    for layer in model_ac.layers.values():
+        orig_select = layer.feed_forward.router._select_experts
+
+        def _counting_select(*args, _orig=orig_select, **kwargs):
+            nonlocal select_calls
+            select_calls += 1
+            return _orig(*args, **kwargs)
+
+        layer.feed_forward.router._select_experts = _counting_select
+
+    tokens = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.long)
+    positions = torch.arange(tokens.numel(), dtype=torch.long)
+
+    out_no_ac = model_no_ac(tokens, positions)
+    out_no_ac.float().pow(2).mean().backward()
+
+    out_ac = model_ac(tokens, positions)
+    out_ac.float().pow(2).mean().backward()
+
+    # 6 physical layers with core 1..3 looped 3x = 12 visits; routing_decision must not recompute on backward.
+    expected_visits = len(model_ac.layers) + (model_ac.num_passes - 1) * len(model_ac.core)
+    assert select_calls == expected_visits
+    torch.testing.assert_close(out_ac, out_no_ac)
+    for (name, p_ac), (_, p_no_ac) in zip(model_ac.named_parameters(), model_no_ac.named_parameters(), strict=True):
+        if p_no_ac.grad is None:
+            assert p_ac.grad is None, f"unexpected grad for {name}"
+        else:
+            assert p_ac.grad is not None, f"missing grad for {name}"
+            torch.testing.assert_close(p_ac.grad, p_no_ac.grad, rtol=1e-2, atol=1e-2)

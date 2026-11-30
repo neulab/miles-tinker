@@ -408,12 +408,15 @@ def _compute_spec_inference_engine(
         f"remaining ranks"
     )
 
+    inference_python = os.environ.get("MILES_INFERENCE_PYTHON")
+    interpreter_prefix = shlex.split(inference_python) if inference_python else python_argv_prefix()
+
     return InferenceEngineSpec(
         args=args,
         model_cfg=model_cfg,
         server_group_config=server_group_config,
         group_index=group_index,
-        interpreter_prefix=python_argv_prefix(),
+        interpreter_prefix=interpreter_prefix,
         name=compute_engine_pool_id(args, model_idx=model_idx, group_index=group_index),
         category=POOL_CATEGORY_INFERENCE_ENGINE,
         deploy_component=DeployComponent.INFERENCE,

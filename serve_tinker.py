@@ -93,7 +93,9 @@ async def serve(args, *, disposer: Disposer):
         ), "Tinker trainers and engines must load the same frozen HF base"
     full_hf_config = load_hf_config(args.hf_checkpoint)
     hf_config = full_hf_config.get_text_config()
-    max_tokens_per_datum = hf_config.max_position_embeddings
+    model_max_ctx = getattr(hf_config, "max_position_embeddings", None) or getattr(hf_config, "model_max_length", None)
+    assert model_max_ctx is not None, "HF text config defines neither max_position_embeddings nor model_max_length"
+    max_tokens_per_datum = model_max_ctx
     if args.train_backend == "torchtitan" and getattr(args, "raw_torchtitan", None) is not None:
         max_tokens_per_datum = min(max_tokens_per_datum, args.raw_torchtitan.seq_length)
     if getattr(args, "tinker_max_tokens_per_datum", None) is not None:
@@ -117,7 +119,7 @@ async def serve(args, *, disposer: Disposer):
     engine_context_length = (
         getattr(args, "rollout_max_context_len", None)
         or args.sglang.common_value("context_length")
-        or hf_config.max_position_embeddings
+        or model_max_ctx
     )
     # SGLang rejects inputs with len >= min(context_len - 1, kv_capacity - 1) - 5, assuming the KV pool
     # exceeds one context; a sequence sampled up to the window must still be accepted as a scoring prompt.
