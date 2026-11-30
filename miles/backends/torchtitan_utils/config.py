@@ -24,7 +24,12 @@ from torchtitan.distributed.spmd_types import spmd_mesh_group
 from torchtitan.models.base import BaseModel
 from torchtitan.models.common.attention import FlexInnerAttention, GQAttention, InnerAttention, MLAAttention
 from torchtitan.models.common.attention.cp_attention import AllGatherKVFlexInnerAttention, Ulysses
-from torchtitan.models.common.attention.gdn import InnerGDN
+try:
+    from torchtitan.models.common.attention.gdn import InnerGDN
+except ImportError:
+    # attn-gym's linear backend requires NVIDIA CuTeDSL (`cutlass`), unavailable on ROCm;
+    # InnerGDN is only referenced on platforms without FlexAttention (TPU replacement path).
+    InnerGDN = None
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE
 from torchtitan.models.common.multimodal import MultimodalModel
@@ -260,8 +265,9 @@ def _replace_inner_attention(model: BaseModel.Config) -> None:
     """Swap in inner attentions keyed on segment ids, for platforms without sparse FlexAttention or attn_gym."""
     replacements: dict[type[InnerAttention.Config], type[InnerAttention.Config]] = {
         FlexInnerAttention.Config: TpuFlashInnerAttention.Config,
-        InnerGDN.Config: TpuGatedDeltaInnerAttention.Config,
     }
+    if InnerGDN is not None:
+        replacements[InnerGDN.Config] = TpuGatedDeltaInnerAttention.Config
     for layer in model.layers:
         for _, inner, parent, field_name in layer.traverse(InnerAttention.Config, recurse=True):
             # MLA wraps the attention kernel it runs

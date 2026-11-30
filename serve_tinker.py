@@ -79,7 +79,8 @@ def _build_topk_cache(args) -> TopkCache | None:
 
 async def serve(args, *, disposer: Disposer):
     assert_installed_sdk_version()
-    full = args.tinker_train_mode == "full"
+    train_mode = getattr(args, "tinker_train_mode", "lora")
+    full = train_mode == "full"
     assert full or args.multi_lora, "serve_tinker --tinker-train-mode lora requires --multi-lora-n-adapters > 0"
     validate_tinker_args(args)
     trainer_configs = compute_trainer_configs(args)
@@ -95,7 +96,7 @@ async def serve(args, *, disposer: Disposer):
     max_tokens_per_datum = hf_config.max_position_embeddings
     if args.train_backend == "torchtitan" and getattr(args, "raw_torchtitan", None) is not None:
         max_tokens_per_datum = min(max_tokens_per_datum, args.raw_torchtitan.seq_length)
-    if args.tinker_max_tokens_per_datum is not None:
+    if getattr(args, "tinker_max_tokens_per_datum", None) is not None:
         max_tokens_per_datum = min(max_tokens_per_datum, args.tinker_max_tokens_per_datum)
     if args.max_tokens_per_gpu is not None:
         if args.train_backend == "megatron":
@@ -114,7 +115,7 @@ async def serve(args, *, disposer: Disposer):
         max_tokens_per_datum = min(max_tokens_per_datum, trainer_token_limit)
     assert max_tokens_per_datum > 0, "trainer token budget must fit at least one padding block"
     engine_context_length = (
-        args.rollout_max_context_len
+        getattr(args, "rollout_max_context_len", None)
         or args.sglang.common_value("context_length")
         or hf_config.max_position_embeddings
     )
@@ -156,7 +157,7 @@ async def serve(args, *, disposer: Disposer):
         exports_tinker_names=False if full else bool(lora_layout.tinker_name_renames),
         max_tokens_per_datum=max_tokens_per_datum,
         max_tokens_per_sample=max_tokens_per_sample,
-        max_tokens_per_request=args.tinker_max_tokens_per_request,
+        max_tokens_per_request=getattr(args, "tinker_max_tokens_per_request", None),
         lora_alpha=None if full else args.lora_alpha,
         lora_type=args.lora_type,
         experts_shared_outer_loras=args.experts_shared_outer_loras,
@@ -169,7 +170,7 @@ async def serve(args, *, disposer: Disposer):
         batch_token_budget=args.tinker_unit_token_budget,
         coalesce_wait_s=args.tinker_coalesce_wait_s,
         coalesce_max_wait_s=args.tinker_coalesce_max_wait_s,
-        train_mode=args.tinker_train_mode,
+        train_mode=train_mode,
     )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
     actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
@@ -196,10 +197,10 @@ async def serve(args, *, disposer: Disposer):
         context_len=engine_context_length,
         max_concurrent_samples=args.tinker_max_concurrent_samples,
         perf_log_path=f"{checkpoint_root}/perf.jsonl",
-        train_mode=args.tinker_train_mode,
+        train_mode=train_mode,
         inference_controller=inference_controller,
         routing_cache=routing_cache,
-        routing_policy=args.tinker_routing_replay_policy,
+        routing_policy=getattr(args, "tinker_routing_replay_policy", "off"),
         full_routing_capture=full_routing_capture,
         topk_cache=topk_cache,
         deterministic_inference=deterministic_inference,

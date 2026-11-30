@@ -62,9 +62,19 @@ async def tinker_startup(monkeypatch: pytest.MonkeyPatch, tmp_path) -> AsyncIter
                 "context_parallel_size": 1,
             }
         ),
-        sglang=SimpleNamespace(common_value={"context_length": None}.__getitem__),
+        sglang=SimpleNamespace(common_value=lambda key: None),
         tinker_server_host="127.0.0.1",
         tinker_server_port=10613,
+        tinker_train_mode="lora",
+        tinker_max_tokens_per_datum=None,
+        tinker_max_tokens_per_request=None,
+        tinker_lease_timeout_s=3600.0,
+        tinker_unit_token_budget=None,
+        tinker_coalesce_wait_s=0.0,
+        tinker_coalesce_max_wait_s=0.0,
+        tinker_max_concurrent_samples=64,
+        tinker_routing_replay_policy="off",
+        rollout_max_context_len=None,
     )
     hf_fields = {"model_type": "qwen3", "max_position_embeddings": 4096, "vocab_size": 128}
     hf_config = SimpleNamespace(**hf_fields, to_dict=lambda: dict(hf_fields))

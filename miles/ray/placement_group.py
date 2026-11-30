@@ -92,9 +92,16 @@ def sort_bundles_head_last(bundle_infos: list[tuple], head_node_ip: str | None) 
     """Placement order of (bundle index, node ip, gpu id) bundles: by node IP and GPU id, Ray head node last.
 
     Trainer ranks take the first bundles (global rank 0 first), so the head node only gets a trainer rank
-    when no other node is left.
+    when no other node is left — unless ``MILES_RAY_HEAD_FIRST=1`` is set (used by heterogeneous
+    disaggregated deployments where the head node runs the trainer stack and worker nodes run rollout).
     """
-    return sorted(bundle_infos, key=lambda info: (info[1] == head_node_ip, sort_key(info)))
+    import os
+
+    head_first = os.environ.get("MILES_RAY_HEAD_FIRST", "").strip().lower() in ("1", "true", "yes")
+    return sorted(
+        bundle_infos,
+        key=lambda info: ((info[1] != head_node_ip) if head_first else (info[1] == head_node_ip), sort_key(info)),
+    )
 
 
 def _get_head_node_ip() -> str | None:

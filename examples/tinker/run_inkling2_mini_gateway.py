@@ -115,11 +115,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
     """Download Inkling-2-Mini and convert MXFP4 weights to BF16 for TorchTitan."""
+    backend = args.create_backend()
     raw_dir = f"{args.model_dir}/Inkling-2-Mini"
-    U.exec_command_cpu(f"mkdir -p {args.model_dir}")
-    U.exec_command_cpu(f"hf download {args.model_name} --local-dir {raw_dir}")
+    backend.exec_command_cpu(f"mkdir -p {args.model_dir}")
+    backend.exec_command_cpu(f"hf download {args.model_name} --local-dir {raw_dir}")
     if not os.path.exists(f"{args.hf_checkpoint}/model.safetensors.index.json"):
-        U.exec_command_cpu(
+        backend.exec_command_cpu(
             f"python tools/convert_inkling2_to_bf16.py --model-dir {raw_dir} --save-dir {args.hf_checkpoint}"
         )
 
@@ -212,12 +213,14 @@ def serve(args: ScriptArgs):
     )
 
     env_vars = {"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python"}
+    if "MILES_RAY_HEAD_FIRST" in os.environ:
+        env_vars["MILES_RAY_HEAD_FIRST"] = os.environ["MILES_RAY_HEAD_FIRST"]
     for pair in args.extra_env_vars.split():
         if "=" in pair:
             k, v = pair.split("=", 1)
             env_vars[k] = v
 
-    U.execute_train(
+    args.create_backend().execute_train(
         train_args=train_args,
         config=args,
         num_gpus_per_node=args.num_gpus_per_node,

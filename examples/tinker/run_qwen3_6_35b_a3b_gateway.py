@@ -424,8 +424,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
     """Download the HF checkpoint. Run once per shared filesystem."""
-    U.exec_command_cpu(f"mkdir -p {args.model_dir}")
-    U.exec_command_cpu(f"hf download {args.model_name} --local-dir {args.hf_checkpoint}")
+    backend = args.create_backend()
+    backend.exec_command_cpu(f"mkdir -p {args.model_dir}")
+    backend.exec_command_cpu(f"hf download {args.model_name} --local-dir {args.hf_checkpoint}")
 
 
 @app.command()
@@ -551,7 +552,7 @@ def serve(args: ScriptArgs):
         f"{perf_args} {mtp_args} {sglang_args} {update_weight_args} {topology_args} {misc_args} {ft_args} {args.extra_args} "
     )
 
-    U.execute_train(
+    args.create_backend().execute_train(
         train_args=train_args,
         config=args,
         num_gpus_per_node=args.num_gpus_per_node,
