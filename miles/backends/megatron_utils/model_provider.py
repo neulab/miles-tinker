@@ -1,5 +1,4 @@
 # Adapt from https://github.com/NVIDIA/Megatron-LM/blob/b1efb3c7126ef7615e8c333432d76e08038e17ff/pretrain_gpt.py
-import argparse
 import inspect
 import logging
 from contextlib import nullcontext
@@ -22,14 +21,19 @@ from miles.backends.megatron_utils.cp_model_config import (
     check_qwen_vl_mrope_patch,
     restore_per_token_loss,
 )
+from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils
+from miles.utils.args.custom_view import compute_custom_function_config
+from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.witness.module import install_witness
 from miles.utils.function_registry import load_function
+from miles.utils.megatron_bridge_utils import load_auto_bridge
+from miles.utils.mxfp4_fake_qat import validate_moe_expert_fake_quant_config
 from miles.utils.replay_base import routing_replay_manager
 
 logger = logging.getLogger(__name__)
 
 
-def _apply_bridge_runtime_config(provider, args: argparse.Namespace) -> None:
+def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
     """Copy the runtime config from args onto a bridge-built provider.
 
     Bridge mode builds the model from the HF checkpoint and skips
@@ -42,95 +46,100 @@ def _apply_bridge_runtime_config(provider, args: argparse.Namespace) -> None:
     parallelism, memory, and numerics settings that really come from args. Put
     new training flags here, not spread across the code.
     """
+    # imported here: conftest's apply_bridge_runtime_config fixture execs this function without the module's imports
+    from miles.utils.megatron_bridge_utils import apply_dsa_backend_args, apply_pipeline_layout, apply_precision_args
+
+    # Bridge providers may default to frozen parts (Qwen3-VL MoE freezes the language model and ViT);
+    # start from fully trainable and let miles args freeze parts below.
+    for freeze_field in ("freeze_language_model", "freeze_vision_model", "freeze_vision_projection"):
+        if hasattr(
+            provider, freeze_field
+        ):  # config-access-exempt: external bridge providers expose model-specific freeze fields
+            setattr(provider, freeze_field, False)
+
     # parallelism / sharding
-    provider.tensor_model_parallel_size = args.tensor_model_parallel_size
-    provider.pipeline_model_parallel_size = args.pipeline_model_parallel_size
-    provider.expert_model_parallel_size = args.expert_model_parallel_size
-    provider.expert_tensor_parallel_size = args.expert_tensor_parallel_size
-    provider.sequence_parallel = args.sequence_parallel
-    provider.context_parallel_size = args.context_parallel_size
+    backend = getattr(args, "backend", None) or args
+    provider.tensor_model_parallel_size = backend.tensor_model_parallel_size
+    provider.pipeline_model_parallel_size = backend.pipeline_model_parallel_size
+    provider.expert_model_parallel_size = backend.expert_model_parallel_size
+    provider.expert_tensor_parallel_size = backend.expert_tensor_parallel_size
+    provider.sequence_parallel = backend.sequence_parallel
+    provider.context_parallel_size = backend.context_parallel_size
     apply_context_parallel_modes(provider, args)
 
     # loss / sequence handling. Qwen3-VL/3.5-VL providers turn calculate_per_token_loss back on in
-    # finalize() at CP>1; the wrapped provider resets it on the built model (restore_per_token_loss).
-    provider.calculate_per_token_loss = args.calculate_per_token_loss
-    provider.variable_seq_lengths = args.variable_seq_lengths
+    # finalize() at CP>1; _finish_bridge_model resets it on the built model (restore_per_token_loss).
+    provider.calculate_per_token_loss = backend.calculate_per_token_loss
+    provider.variable_seq_lengths = backend.variable_seq_lengths
+
+    # The non-bridge path reads it from args through core_transformer_config_from_args.
+    provider.mtp_detach_heads = backend.mtp_detach_heads
 
     # numerics (training infra, not model-defining)
-    provider.attention_softmax_in_fp32 = args.attention_softmax_in_fp32
-    provider.gradient_accumulation_fusion = args.gradient_accumulation_fusion
-    provider.fp32_residual_connection = args.fp32_residual_connection
-    provider.deterministic_mode = args.deterministic_mode
+    provider.attention_softmax_in_fp32 = backend.attention_softmax_in_fp32
+    provider.gradient_accumulation_fusion = backend.gradient_accumulation_fusion
+    provider.fp32_residual_connection = backend.fp32_residual_connection
+    provider.deterministic_mode = backend.deterministic_mode
 
     # activation recompute (silently dropped before -> no checkpointing -> OOM at long context)
-    provider.recompute_granularity = args.recompute_granularity
-    provider.recompute_method = args.recompute_method
-    provider.recompute_num_layers = args.recompute_num_layers
-    provider.recompute_modules = args.recompute_modules
+    provider.recompute_granularity = backend.recompute_granularity
+    provider.recompute_method = backend.recompute_method
+    provider.recompute_num_layers = backend.recompute_num_layers
+    provider.recompute_modules = backend.recompute_modules
 
     # activation / memory offload
-    provider.cpu_offloading_num_layers = args.cpu_offloading_num_layers
-    provider.distribute_saved_activations = args.distribute_saved_activations
+    provider.cpu_offloading_num_layers = backend.cpu_offloading_num_layers
+    provider.distribute_saved_activations = backend.distribute_saved_activations
     # cpu_offloading is derived, set only when cpu_offloading_num_layers>0; guard its presence.
-    if hasattr(args, "cpu_offloading"):
-        provider.cpu_offloading = args.cpu_offloading
+    if hasattr(
+        backend, "cpu_offloading"
+    ):  # config-access-exempt: Megatron creates this flag only when CPU offload is enabled
+        provider.cpu_offloading = backend.cpu_offloading
 
     # communication overlap
-    provider.tp_comm_overlap = args.tp_comm_overlap
+    provider.tp_comm_overlap = backend.tp_comm_overlap
 
-    # fp8
-    provider.fp8 = args.fp8
-    provider.fp8_recipe = args.fp8_recipe
+    # before the fake-QAT check below, which reads fp8 / fp4
+    apply_precision_args(provider, args)
 
     # attention kernel selection
-    provider.attention_backend = args.attention_backend
+    provider.attention_backend = backend.attention_backend
+
+    # The HF checkpoint can contain an MTP module even when this run trains only
+    # the target model. An explicit runtime value, including None, overrides it.
+    provider.mtp_num_layers = getattr(backend, "mtp_num_layers", None) or None
+    if getattr(args, "enable_mtp_training", False):
+        provider.mtp_detach_heads = True
+        provider.mtp_loss_scaling_factor = getattr(backend, "mtp_loss_scaling_factor", 0.2)
+
+    # TEGroupedLinear rounds the routed-expert weights onto this format's grid once per forward-backward pass.
+    provider.moe_expert_fake_quant = getattr(args, "routed_expert_qat", None)
+    if provider.moe_expert_fake_quant is not None:
+        validate_moe_expert_fake_quant_config(provider)
 
     # MoE token dispatcher (same-name, always present)
-    provider.moe_token_dispatcher_type = args.moe_token_dispatcher_type
-
-    # MTP depth. megatron.bridge derives mtp_num_layers from the HF config
-    # (CONFIG_MAPPING mtp_num_hidden_layers -> 1 for Qwen3.5/3.6), so without this
-    # line ``--mtp-num-layers 0`` never reached the provider: provide() built the MTP
-    # block, which the fused lm head rejects at install and which otherwise trains
-    # the MTP objective (mtp_loss_scaling_factor) on a second [T, V] logits tensor.
-    # None (not 0) is what build_mtp_spec checks; same rule as the raw path below
-    # and miles_plugins/megatron_bridge/nemotron_h.py. mtp_loss_scaling_factor is
-    # left alone (inert without an MTP block).
-    provider.mtp_num_layers = getattr(args, "mtp_num_layers", None) or None
-    if getattr(args, "enable_mtp_training", False):
-        # mirror the raw path: keep RL MTP gradients out of the shared embedding / lm head
-        provider.mtp_detach_heads = True
-        provider.mtp_loss_scaling_factor = getattr(args, "mtp_loss_scaling_factor", 0.2)
-
-    # arg name != provider field; arg default None, so propagate only when the user set it
-    if getattr(args, "decoder_first_pipeline_num_layers", None) is not None:
-        provider.num_layers_in_first_pipeline_stage = args.decoder_first_pipeline_num_layers
-    if getattr(args, "decoder_last_pipeline_num_layers", None) is not None:
-        provider.num_layers_in_last_pipeline_stage = args.decoder_last_pipeline_num_layers
+    provider.moe_token_dispatcher_type = backend.moe_token_dispatcher_type
 
     # MoE training knobs: override only when explicitly set, else keep the provider's value
-    if getattr(args, "moe_router_bias_update_rate", None) is not None:
-        provider.moe_router_bias_update_rate = args.moe_router_bias_update_rate
-    if getattr(args, "moe_aux_loss_coeff", None) is not None:
-        provider.moe_aux_loss_coeff = args.moe_aux_loss_coeff
+    if getattr(backend, "moe_router_bias_update_rate", None) is not None:
+        provider.moe_router_bias_update_rate = backend.moe_router_bias_update_rate
+    if getattr(backend, "moe_aux_loss_coeff", None) is not None:
+        provider.moe_aux_loss_coeff = backend.moe_aux_loss_coeff
 
-    # Vision tower of a VL checkpoint (Qwen3.5/3.6 VL providers default to training it). A text-only
-    # gateway never feeds it, so without freezing its params occupy the DDP grad buffers and the
-    # optimizer (~2.9 GiB/rank for Qwen3.6-35B) and decoupled weight decay drifts them every step.
     if getattr(args, "freeze_vision_model", False):
         frozen = [f for f in ("freeze_vision_model", "freeze_vision_projection") if hasattr(provider, f)]
         for field in frozen:
             setattr(provider, field, True)
         logger.info(f"bridge: freezing the vision stack ({', '.join(frozen) or 'no vision fields on this provider'})")
 
-    if hasattr(provider, "dsa_attention_backend"):
-        provider.dsa_attention_backend = getattr(args, "dsa_attention_backend", "megatron")
+    apply_pipeline_layout(provider, args)
+    apply_dsa_backend_args(provider, args)
 
 
-def _check_bridge_mtp_depth(provider, args: argparse.Namespace) -> None:
-    """Fail at provider construction (before the HF weight load) when the bridge
-    provider's MTP depth disagrees with ``--mtp-num-layers``."""
-    wanted = getattr(args, "mtp_num_layers", None) or None
+def _check_bridge_mtp_depth(provider, args: TrainerConfig) -> None:
+    """Fail at provider construction when the bridge provider's MTP depth disagrees with --mtp-num-layers."""
+    backend = getattr(args, "backend", None) or args
+    wanted = getattr(backend, "mtp_num_layers", None) or None
     got = getattr(provider, "mtp_num_layers", None) or None
     if bool(got) != bool(wanted) or (wanted and got != wanted):
         raise ValueError(
@@ -139,60 +148,24 @@ def _check_bridge_mtp_depth(provider, args: argparse.Namespace) -> None:
         )
 
 
-def _check_model_mtp(model, args: argparse.Namespace) -> None:
-    """A built model must not carry an MTP block when ``--mtp-num-layers`` is 0/None
-    (VL wrappers keep the GPTModel under ``language_model``). The other direction
-    is pipeline-stage dependent and is covered by ``_check_bridge_mtp_depth``."""
+def _check_model_mtp(model, args: TrainerConfig) -> None:
+    """A built model must not carry an MTP block when --mtp-num-layers is 0/None."""
+    backend = getattr(args, "backend", None) or args
     inner = getattr(model, "language_model", model)
-    if getattr(inner, "mtp_process", False) and not getattr(args, "mtp_num_layers", None):
+    if getattr(inner, "mtp_process", False) and not getattr(backend, "mtp_num_layers", None):
         raise ValueError(
             f"{type(inner).__name__}.mtp_process is True but --mtp-num-layers is "
-            f"{getattr(args, 'mtp_num_layers', None)!r}: the MTP block would be trained "
+            f"{getattr(backend, 'mtp_num_layers', None)!r}: the MTP block would be trained "
             "(and rejected by the fused lm head)"
         )
 
 
 def _bridge_builds_from_model_config(bridge) -> bool:
-    """Whether megatron-bridge builds this family through its ModelBuilder (``get_model_config()``).
-
-    Families that moved there (``USE_MODEL_CONFIG_FOR_CONVERSION``, Muse Glimmer the first) keep only a
-    deprecated ``to_megatron_provider()``: a generic GPTModelProvider without the family's modules (for
-    Glimmer an empty one whose ``finalize()`` divides by zero), so they must not take the provider path.
-    """
+    """Whether megatron-bridge builds this family through its ModelBuilder (get_model_config())."""
     return bool(getattr(getattr(bridge, "_model_bridge", None), "USE_MODEL_CONFIG_FOR_CONVERSION", False))
 
 
-def _builder_backed_model_config(bridge, args: argparse.Namespace, role: Literal["actor", "critic"]):
-    """The family's ModelConfig with miles' runtime settings, finalized once for every pipeline stage.
-
-    The ModelConfig nests a TransformerConfig and forwards flat assignments to it (and refuses unknown
-    fields), so the provider path's runtime-config copy applies unchanged. Two settings differ:
-
-    * ``transformer_impl`` comes from ``--transformer-impl``: megatron-bridge leaves some builder-backed
-      families at its ``local`` implementation (unfused attention that materializes S x S scores and cannot
-      take packed THD rows), which its own recipes override to ``transformer_engine`` as well.
-    * Context parallelism is refused: these models slice their inputs for CP themselves, while miles hands
-      every rank its pre-sharded zigzag rows, which would be sliced a second time.
-    """
-    if args.context_parallel_size > 1:
-        raise ValueError(
-            f"--context-parallel-size {args.context_parallel_size}: {type(bridge._model_bridge).__name__} builds "
-            "through megatron-bridge's ModelBuilder, whose models slice their inputs for context parallelism "
-            "themselves; miles' pre-sharded rows would be sliced twice. Use --context-parallel-size 1."
-        )
-    model_config = bridge.get_model_config()
-    _apply_bridge_runtime_config(model_config, args)
-    model_config.transformer_impl = args.transformer_impl
-    if role == "critic":
-        model_config.share_embeddings_and_output_weights = False
-    model_config.finalize()
-    _check_bridge_mtp_depth(model_config, args)
-    logger.info(f"bridge: {type(model_config).__name__} through its ModelBuilder: {_describe_layers(model_config)}")
-    return model_config
-
-
 def _describe_layers(model_config) -> str:
-    """The attention settings a builder-backed config resolved to, for the trainer log."""
     window_layers = getattr(model_config, "window_attn_skip_freq", None)
     no_rope_layers = getattr(model_config, "no_rope_freq", None)
     return (
@@ -206,8 +179,29 @@ def _describe_layers(model_config) -> str:
     )
 
 
-def _builder_backed_model_provider(bridge, args: argparse.Namespace, role: Literal["actor", "critic"]):
-    """``get_model``'s provider for a builder-backed family: the config's builder builds each stage."""
+def _builder_backed_model_config(bridge, args: TrainerConfig, role: Literal["actor", "critic"]):
+    """The family's ModelConfig with miles' runtime settings, finalized once for every pipeline stage."""
+    backend = getattr(args, "backend", None) or args
+    cp_size = getattr(backend, "context_parallel_size", 1)
+    if cp_size > 1:
+        raise ValueError(
+            f"--context-parallel-size {cp_size}: {type(bridge._model_bridge).__name__} builds "
+            "through megatron-bridge's ModelBuilder, whose models slice their inputs for context parallelism "
+            "themselves; miles' pre-sharded rows would be sliced twice. Use --context-parallel-size 1."
+        )
+    model_config = bridge.get_model_config()
+    _apply_bridge_runtime_config(model_config, args)
+    model_config.transformer_impl = getattr(backend, "transformer_impl", "transformer_engine")
+    if role == "critic":
+        model_config.share_embeddings_and_output_weights = False
+    model_config.finalize()
+    _check_bridge_mtp_depth(model_config, args)
+    logger.info(f"bridge: {type(model_config).__name__} through its ModelBuilder: {_describe_layers(model_config)}")
+    return model_config
+
+
+def _builder_backed_model_provider(bridge, args: TrainerConfig, role: Literal["actor", "critic"]):
+    """get_model's provider for a builder-backed family: the config's builder builds each stage."""
     model_config = _builder_backed_model_config(bridge, args, role)
     builder = model_config.get_builder_cls()(model_config)
 
@@ -220,24 +214,31 @@ def _builder_backed_model_provider(bridge, args: argparse.Namespace, role: Liter
     ):
         assert config is None, "miles builds the config from args, so it expects config to be None"
         if pg_collection is None:
-            # Megatron's get_model always passes one; a caller that does not gets the mpu groups, as it would there
             from megatron.core.process_groups_config import ProcessGroupCollection
 
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         model = builder.build_model(
             pg_collection, pre_process=pre_process, post_process=post_process, vp_stage=vp_stage
         )
-        return _finish_bridge_model(model, args, role=role, post_process=post_process)
+        return _finish_bridge_model(model, args, role=role, post_process=post_process, vp_stage=vp_stage)
 
     return wrapped_builder_provider
 
 
-def _finish_bridge_model(model, args: argparse.Namespace, *, role: Literal["actor", "critic"], post_process: bool):
-    """The checks and wrappers every bridge-built model stage gets, from a provider or a builder."""
+def _finish_bridge_model(
+    model,
+    args: TrainerConfig,
+    *,
+    role: Literal["actor", "critic"],
+    post_process: bool,
+    vp_stage: int | None = None,
+):
+    """Checks and wrappers applied to every bridge-built model stage (provider or builder)."""
+    backend = getattr(args, "backend", None) or args
     if changed := restore_per_token_loss(model, args):
         logger.info(
-            f"bridge: reset calculate_per_token_loss={args.calculate_per_token_loss} on {changed} "
-            f"config(s) of {type(model).__name__} (the provider's finalize() changed it)"
+            f"bridge: reset calculate_per_token_loss={getattr(backend, 'calculate_per_token_loss', False)} on "
+            f"{changed} config(s) of {type(model).__name__} (the provider's finalize() changed it)"
         )
     check_qwen_vl_mrope_patch(model, args)
     _check_model_mtp(model, args)
@@ -246,11 +247,12 @@ def _finish_bridge_model(model, args: argparse.Namespace, *, role: Literal["acto
             input_size=model.config.hidden_size, output_size=1, config=model.config
         )
     assert not getattr(args, "enable_witness", False), "Witness is not supported yet in this mode"
-    # Gemma-4 and Muse Glimmer return (logits, loss_mask) when given a loss mask; keep the logits only.
+    ModelCompanionInstallationUtils.install(model=model, chunk_index=vp_stage or 0)
+    # Gemma-4 and Muse Glimmer return (logits, loss_mask) when given a loss mask; keep logits only.
     _bridge_forward = model.forward
 
-    def _logits_only_forward(*args, **kwargs):
-        out = _bridge_forward(*args, **kwargs)
+    def _logits_only_forward(*fwd_args, **fwd_kwargs):
+        out = _bridge_forward(*fwd_args, **fwd_kwargs)
         return out[0] if isinstance(out, tuple) else out
 
     model.forward = _logits_only_forward
@@ -290,11 +292,11 @@ class LinearForLastLayer(torch.nn.Linear):
 
 
 def get_model_provider_func(
-    args: argparse.Namespace,
+    args: TrainerConfig,
     role: Literal["actor", "critic"] = "actor",
 ):
     # Support custom model provider path (similar to --custom-rm-path for reward models)
-    if getattr(args, "custom_model_provider_path", None):
+    if (custom_model_provider_path := args.custom_model_provider_path) is not None:
 
         def wrapped_model_provider(
             pre_process: bool = True,
@@ -304,27 +306,32 @@ def get_model_provider_func(
             pg_collection=None,
         ) -> GPTModel:
             assert config is None, "miles builds the config from args, so it expects config to be None"
-            custom_model_provider = load_function(args.custom_model_provider_path)
+            custom_model_provider = load_function(custom_model_provider_path)
             # Check if the custom provider supports vp_stage parameter
-            has_vp_stage = "vp_stage" in inspect.signature(custom_model_provider).parameters
+            parameters = inspect.signature(custom_model_provider).parameters
+            provider_kwargs = {}
+            if "args" in parameters:
+                fn_args = compute_custom_function_config(args, custom_model_provider_path)
+                provider_kwargs["args"] = fn_args
+            has_vp_stage = "vp_stage" in parameters
             if has_vp_stage:
-                model = custom_model_provider(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
+                model = custom_model_provider(
+                    pre_process=pre_process, post_process=post_process, vp_stage=vp_stage, **provider_kwargs
+                )
             else:
-                model = custom_model_provider(pre_process=pre_process, post_process=post_process)
+                model = custom_model_provider(pre_process=pre_process, post_process=post_process, **provider_kwargs)
             # Apply critic output layer if needed
             if post_process and role == "critic":
                 model.output_layer = LinearForLastLayer(
                     input_size=model.config.hidden_size, output_size=1, config=model.config
                 )
-            _maybe_install_witness(args, model)
+            _maybe_install_witness(args, model, vp_stage=vp_stage)
             return model
 
         return wrapped_model_provider
 
     if args.megatron_to_hf_mode == "bridge":
-        from megatron.bridge import AutoBridge
-
-        bridge = AutoBridge.from_hf_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        bridge = load_auto_bridge(args.hf_checkpoint)
         if _bridge_builds_from_model_config(bridge):
             return _builder_backed_model_provider(bridge, args, role)
         provider = bridge.to_megatron_provider(load_weights=False)
@@ -333,7 +340,6 @@ def get_model_provider_func(
             provider.share_embeddings_and_output_weights = False
         provider.finalize()
         _check_bridge_mtp_depth(provider, args)
-        # what the provider's own __init__ asserts may differ from args (see restore_per_token_loss)
         finalized_per_token_loss = provider.calculate_per_token_loss
 
         def wrapped_bridge_provider(
@@ -349,10 +355,9 @@ def get_model_provider_func(
             # caller's pg_collection here, those code paths hit AttributeError.
             if pg_collection is not None:
                 provider._pg_collection = pg_collection
-            # the provider is the model's config: a previous chunk's reset must not trip this build's assert
             provider.calculate_per_token_loss = finalized_per_token_loss
             model = provider.provide(pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
-            return _finish_bridge_model(model, args, role=role, post_process=post_process)
+            return _finish_bridge_model(model, args, role=role, post_process=post_process, vp_stage=vp_stage)
 
         return wrapped_bridge_provider
 
@@ -375,26 +380,19 @@ def get_model_provider_func(
         Returns:
             Union[GPTModel, megatron.legacy.model.GPTModel]: The returned model
         """
-        use_te = args.transformer_impl == "transformer_engine"
+        use_te = args.backend.transformer_impl == "transformer_engine"
 
         # Experimental loading arguments from yaml
         assert config is None, "miles builds the config from args, so it expects config to be None"
-        config = core_transformer_config_from_args(args)
+        config = core_transformer_config_from_args(args.backend)
 
-        # `enable_mtp_training` comes from miles' arg parser; megatron-only arg contexts
-        # (e.g. the run_megatron debug worker) won't have it, so default to False.
-        if getattr(args, "enable_mtp_training", False):
-            # Detach the MTP heads so RL MTP gradients do not flow into the shared
-            # output layer / embedding.
-            config.mtp_detach_heads = True
-
-        if args.spec is not None:
-            transformer_layer_spec = import_module(args.spec)
+        if args.backend.spec is not None:
+            transformer_layer_spec = import_module(args.backend.spec)
             # Allow the spec to be a function so that user can use customized Megatron easier.
             if callable(transformer_layer_spec):
                 transformer_layer_spec = transformer_layer_spec(args, config, vp_stage)
         else:
-            if args.num_experts:
+            if args.backend.num_experts:
                 # Define the decoder block spec
                 kwargs = {
                     "use_transformer_engine": use_te,
@@ -406,18 +404,18 @@ def get_model_provider_func(
                 # Define the decoder layer spec
                 if use_te:
                     transformer_layer_spec = get_gpt_layer_with_transformer_engine_spec(
-                        num_experts=args.num_experts,
-                        moe_grouped_gemm=args.moe_grouped_gemm,
-                        qk_layernorm=args.qk_layernorm,
-                        multi_latent_attention=args.multi_latent_attention,
+                        num_experts=args.backend.num_experts,
+                        moe_grouped_gemm=args.backend.moe_grouped_gemm,
+                        qk_layernorm=args.backend.qk_layernorm,
+                        multi_latent_attention=args.backend.multi_latent_attention,
                     )
                 else:
                     transformer_layer_spec = get_gpt_layer_local_spec(
-                        num_experts=args.num_experts,
-                        moe_grouped_gemm=args.moe_grouped_gemm,
-                        qk_layernorm=args.qk_layernorm,
-                        multi_latent_attention=args.multi_latent_attention,
-                        normalization=args.normalization,
+                        num_experts=args.backend.num_experts,
+                        moe_grouped_gemm=args.backend.moe_grouped_gemm,
+                        qk_layernorm=args.backend.qk_layernorm,
+                        multi_latent_attention=args.backend.multi_latent_attention,
+                        normalization=args.backend.normalization,
                         use_kitchen=config.use_kitchen,
                         use_kitchen_attention=config.use_kitchen_attention,
                         kitchen_attention_backend=config.kitchen_attention_backend,
@@ -425,7 +423,7 @@ def get_model_provider_func(
 
         build_model_context = nullcontext
         build_model_context_args = {}
-        if args.fp8_param_gather:
+        if args.backend.fp8_param_gather:
             try:
                 from transformer_engine.pytorch import fp8_model_init
 
@@ -443,23 +441,24 @@ def get_model_provider_func(
         kwargs = {
             "config": config,
             "transformer_layer_spec": transformer_layer_spec,
-            "vocab_size": args.padded_vocab_size,
-            "max_sequence_length": args.max_position_embeddings,
+            "vocab_size": args.backend.padded_vocab_size,
+            "max_sequence_length": args.backend.max_position_embeddings,
             "pre_process": pre_process,
             "post_process": post_process,
-            "fp16_lm_cross_entropy": args.fp16_lm_cross_entropy,
+            "fp16_lm_cross_entropy": args.backend.fp16_lm_cross_entropy,
             "parallel_output": True,
-            "share_embeddings_and_output_weights": role != "critic" and not args.untie_embeddings_and_output_weights,
-            "position_embedding_type": args.position_embedding_type,
-            "rotary_percent": args.rotary_percent,
-            "rotary_base": args.rotary_base,
-            "rope_scaling": args.use_rope_scaling,
+            "share_embeddings_and_output_weights": role != "critic"
+            and not args.backend.untie_embeddings_and_output_weights,
+            "position_embedding_type": args.backend.position_embedding_type,
+            "rotary_percent": args.backend.rotary_percent,
+            "rotary_base": args.backend.rotary_base,
+            "rope_scaling": args.backend.use_rope_scaling,
         }
 
         if vp_stage is not None:
             kwargs["vp_stage"] = vp_stage
 
-        if args.mtp_num_layers:
+        if args.backend.mtp_num_layers:
             from megatron.core.models.gpt.gpt_layer_specs import get_gpt_mtp_block_spec
 
             mtp_kwargs = {
@@ -470,7 +469,7 @@ def get_model_provider_func(
 
             # hard code here to skip r3 registration for mtp layers
             # getattr is required to avoid ckpt conversion errors
-            if getattr(args, "use_rollout_routing_replay", False):
+            if args.use_rollout_routing_replay:
                 prev_routing_replay_enabled = routing_replay_manager.enabled
                 routing_replay_manager.enabled = False
                 logger.warning(
@@ -478,30 +477,46 @@ def get_model_provider_func(
                 )
             mtp_block_spec = get_gpt_mtp_block_spec(config, transformer_layer_spec, **mtp_kwargs)
             kwargs["mtp_block_spec"] = mtp_block_spec
-            if getattr(args, "use_rollout_routing_replay", False):
+            if args.use_rollout_routing_replay:
                 # restore instead of forcing True: the critic role keeps the manager disabled
                 routing_replay_manager.enabled = prev_routing_replay_enabled
 
         with build_model_context(**build_model_context_args):
             model = GPTModel(**kwargs)
 
+        _maybe_freeze_native_dsa_indexer(args, model)
+
         if post_process and role == "critic":
             model.output_layer = LinearForLastLayer(input_size=config.hidden_size, output_size=1, config=config)
 
-        _maybe_install_witness(args, model)
+        _maybe_install_witness(args, model, vp_stage=vp_stage)
 
         return model
 
     return model_provider
 
 
+def _maybe_freeze_native_dsa_indexer(args: TrainerConfig, model: GPTModel) -> None:
+    if args.dsa_impl == "megatron" and model.config.dsa_indexer_loss_coeff == 0:
+        # Native DSA runs its indexer under no_grad without the auxiliary objective.
+        # Exclude these unused parameters from DDP and optimizer weight decay.
+        for name, parameter in model.named_parameters():
+            if ".self_attention.core_attention.indexer." in name:
+                parameter.requires_grad_(False)
+
+
 def _maybe_install_witness(
-    args: argparse.Namespace,
+    args: TrainerConfig,
     model: GPTModel,
+    *,
+    vp_stage: int | None,
 ) -> None:
-    if getattr(args, "enable_witness", False):
+    ModelCompanionInstallationUtils.install(model=model, chunk_index=vp_stage or 0)
+    if args.enable_witness:
         install_witness(
             model,
             buffer_size=args.witness_buffer_size,
-            sequence_parallel=getattr(model.config, "sequence_parallel", False),
+            sequence_parallel=getattr(
+                model.config, "sequence_parallel", False
+            ),  # config-access-exempt: third-party providers differ in sequence_parallel support
         )

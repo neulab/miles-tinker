@@ -16,8 +16,7 @@ heads, and a vision tower that stays frozen: TP4 training (TP up to 8, the KV
 heads replicated past 2), TP2 engines (four per node), no routing replay, no
 context parallelism (megatron-bridge's Glimmer model slices its own input for
 CP, which miles pre-shards). It needs a megatron-bridge with the builder-backed
-Glimmer bridge, the Megatron-LM APIs it uses, and transformers 5.15 (the
-overlay of ``deploy/abci/overlays/muse-glimmer``); the fused head applies its
+Glimmer bridge, the Megatron-LM APIs it uses, and transformers 5.15; the fused head applies its
 logit multiplier and softcap. Glimmer's position limit is 131072, so a 128K
 gateway takes ``--context-len 131066`` (the engines get 6 tokens more).
 
@@ -424,8 +423,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
 @U.dataclass_cli
 def prepare(args: ScriptArgs):
     """Download the HF checkpoint. Run once per shared filesystem."""
-    U.exec_command_cpu(f"mkdir -p {args.model_dir}")
-    U.exec_command_cpu(f"hf download {args.model_name} --local-dir {args.hf_checkpoint}")
+    backend = args.create_backend()
+    backend.exec_command_cpu(f"mkdir -p {args.model_dir}")
+    backend.exec_command_cpu(f"hf download {args.model_name} --local-dir {args.hf_checkpoint}")
 
 
 @app.command()
@@ -551,7 +551,7 @@ def serve(args: ScriptArgs):
         f"{perf_args} {mtp_args} {sglang_args} {update_weight_args} {topology_args} {misc_args} {ft_args} {args.extra_args} "
     )
 
-    U.execute_train(
+    args.create_backend().execute_train(
         train_args=train_args,
         config=args,
         num_gpus_per_node=args.num_gpus_per_node,

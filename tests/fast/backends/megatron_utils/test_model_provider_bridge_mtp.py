@@ -54,7 +54,13 @@ def provider_module():
         _stub("megatron.bridge", {"AutoBridge": None})
         for name in [m for m in sys.modules if m.startswith("miles.backends.megatron_utils.model_provider")]:
             del sys.modules[name]
-        yield importlib.import_module("miles.backends.megatron_utils.model_provider")
+        mod = importlib.import_module("miles.backends.megatron_utils.model_provider")
+        orig_install = mod.ModelCompanionInstallationUtils.install
+        mod.ModelCompanionInstallationUtils.install = staticmethod(lambda *a, **kw: None)
+        try:
+            yield mod
+        finally:
+            mod.ModelCompanionInstallationUtils.install = orig_install
     finally:
         sys.modules.clear()
         sys.modules.update(saved)
@@ -66,6 +72,8 @@ class _Args(Namespace):
     def __getattr__(self, name):  # only reached for attributes not set explicitly
         if name.startswith("__"):
             raise AttributeError(name)
+        if name == "backend":
+            return self
         return None
 
 
@@ -73,6 +81,7 @@ def _args(**overrides) -> _Args:
     base = dict(
         megatron_to_hf_mode="bridge",
         hf_checkpoint="/snap/qwen3.6",
+        mtp_detach_heads=False,
         custom_model_provider_path=None,
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=1,

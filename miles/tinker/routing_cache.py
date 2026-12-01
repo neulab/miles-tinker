@@ -485,3 +485,47 @@ def _lcp(a: np.ndarray, b: np.ndarray) -> int:
         return 0
     mismatch = np.flatnonzero(a[:bound] != b[:bound])
     return int(mismatch[0]) if mismatch.size else bound
+
+
+def _cfg_get(obj, key: str, default=None):
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def extract_routing_shape(args, hf_config) -> tuple[int, int, int]:
+    """Return ``(num_effective_moe_layers, topk, num_experts)`` for R3 cache & replay sizing.
+
+    Unwraps nested ``hf_config.text_config`` (e.g. multimodal/Inkling2 configs) and expands
+    looped-core architectures (``loop_config`` with ``num_passes > 1``) into total execution-order
+    MoE layer visits (e.g. 24 physical layers with core 6..18 looped 3x -> 48 streams).
+    """
+    megatron = args.raw_megatron.base_args if getattr(args, "raw_megatron", None) is not None else {}
+    text_cfg = _cfg_get(hf_config, "text_config") or hf_config
+    num_layers = megatron.get("num_layers") or _cfg_get(text_cfg, "num_hidden_layers")
+    loop_cfg = _cfg_get(text_cfg, "loop_config")
+    if num_layers is not None and loop_cfg is not None:
+        num_passes = _cfg_get(loop_cfg, "num_passes", 1) or 1
+        core_start = _cfg_get(loop_cfg, "core_start")
+        core_end = _cfg_get(loop_cfg, "core_end")
+        if num_passes > 1 and core_start is not None and core_end is not None:
+            num_layers = int(num_layers) + (int(num_passes) - 1) * (int(core_end) - int(core_start))
+    topk = (
+        megatron.get("moe_router_topk")
+        or _cfg_get(text_cfg, "num_experts_per_tok")
+        or _cfg_get(text_cfg, "moe_router_topk")
+    )
+    num_experts = (
+        megatron.get("num_experts")
+        or _cfg_get(text_cfg, "n_routed_experts")
+        or _cfg_get(text_cfg, "num_experts")
+        or _cfg_get(text_cfg, "num_local_experts")
+    )
+    if not (num_layers and topk and num_experts):
+        raise ValueError(
+            f"--use-rollout-routing-replay needs num_layers ({num_layers}), topk ({topk}), "
+            f"and num_experts ({num_experts}) from model args or HF config"
+        )
+    return int(num_layers), int(topk), int(num_experts)

@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from miles.backends.megatron_utils import tinker_mtp
-from miles.backends.training_utils.loss_hub import fused_lm_head
+from miles.backends.training_utils.loss.hub import fused_lm_head
 
 
 def _model_with_grad_buffers():
