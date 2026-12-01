@@ -109,7 +109,7 @@ gateway's mode (`UserInputError`).
   parallel topology (TP/PP/DP) must match the save.
 - Resume works across gateway restarts and sessions of the same tenant because
   `weights_info` and `load_state` read the sidecar; restart the gateway with the
-  same `--checkpoint-root` (`RUN_NAME` in `deploy/abci/tinker_gateway.pbs`).
+  same `--checkpoint-root`.
 - Deleting a checkpoint (`RestClient.delete_checkpoint`, `DELETE
   .../checkpoints/weights/<name>`) takes the directory away at once with one
   rename, so the request returns in milliseconds even for a 352 GB save, and
@@ -133,13 +133,9 @@ the same `TINKER_API_KEY` tenant and `RUN_NAME` (`--checkpoint-root`). Every
 (re)launch writes a fresh ~490 GB `kind=both` checkpoint under a new
 `model_id`, named `recovery-<start_batch>`; `checkpoint.recovery_every` writes
 one `recovery-<batch>` per step on top of the permanent `<batch>` checkpoints
-of `checkpoint.every`, so a crash loses at most one step.
-`deploy/abci/clients/prune_tinker_checkpoints.py` (run every 10 min by the
-client script) deletes `recovery-*` directories across all `model_id`s except
-the newest two recovery records', the last `state_path` record's and any
-directory modified in the last 30 min; permanent names (`<batch>`,
-`<batch>_interrupted`, `final`) are kept forever. Job layout and teardown:
-`docs/fork/deploy-pbs-15node.md`.
+of `checkpoint.every`, so a crash loses at most one step. Platoon's built-in
+`checkpoint.keep_recovery` handles recovery checkpoint pruning automatically;
+permanent names (`<batch>`, `<batch>_interrupted`, `final`) are kept forever.
 
 ## Memory and performance (Qwen3-4B, 8 H200 trainers TP=1/DP=8)
 
@@ -312,11 +308,10 @@ Knobs and limits:
 | Checkpoints | the distributed optimizer shards over DP*CP: resume with optimizer state at the same TP/EP/DP*CP layout (a CP1 save into a CP2 run is untested) |
 | Images | v25 `miles-latest-cu13.sif` (see MRoPE above) |
 
-ABCI example (two nodes, the Qwen3.5-4B parity recipe; `deploy/abci/README.md`):
-`LAUNCHER_ARGS="--model-variant 4b --cp 2 --context-len 8192 --max-tokens-per-datum 8193"`.
+Example (two nodes, the Qwen3.5-4B parity recipe; see `deploy/README.md`):
+`--model-variant 4b --cp 2 --context-len 8192 --max-tokens-per-datum 8193`.
 
-Parity check: `deploy/clients/tinker_cp_parity.py run` (the CLIENT_SCRIPT
-`deploy/abci/clients/cp_parity.sh`) against a CP=1 and a CP>1 gateway of the
+Parity check: `deploy/clients/tinker_cp_parity.py run` against a CP=1 and a CP>1 gateway of the
 same snapshot, plus a correct alternative CP=1 layout (TP2) as the noise
 reference, then `tinker_cp_parity.py compare <cp1.json> <cpN.json> --noise
 <tp2.json>`. It reports per-chunk and near-boundary logprob deltas, per-datum

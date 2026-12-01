@@ -139,17 +139,13 @@ The default 35B arguments remain covered by the original exact-argument test.
 Recordings for the model variants and frozen/trained Qwen MTP drafts live under
 `tests/snapshots/launch_scripts/py/examples/tinker/run_qwen3_6_35b_a3b_gateway.py/`.
 
-## Gateway presets (`deploy/abci/presets/*.env`)
+## Gateway recipes (see `deploy/README.md`)
 
-`deploy/abci/tinker_gateway.pbs` takes `PRESET=<name>` and reads the launcher, `LAUNCHER_ARGS`,
-`EXTRA_ARGS`, the snapshot (`HF_MODEL` at `HF_REVISION` under `$HF_HOME`) and the client's
-`TINKER_SAMPLE_TIMEOUT_SECONDS` from `deploy/abci/presets/<name>.env`; a non-empty job variable
-replaces a preset value (runbook: `deploy/abci/README.md`, section 4).
+Site-specific batch scripts and `.env` presets live in the consuming project repo; below are the
+reference flag sets for `run_qwen3_6_35b_a3b_gateway.py` (see `deploy/README.md` for Inkling-2-Mini
+and general multi-node launch instructions).
 
-`qwen3.8-27b-128k` is the fcs-q38 gateway, as rasp's `launch/abci/submit.sh frontiercs-*` submits it,
-with one change: `--model-name` is the HF id `apurvaga/Qwen3.8-27B-preserve-thinking` where fcs-q38
-passed the snapshot path, so the gateway advertises the id and a trainer's `model_name` names the id.
-Through `run_qwen3_6_35b_a3b_gateway.py serve` its options give:
+`qwen3.8-27b-128k` serves `apurvaga/Qwen3.8-27B-preserve-thinking` at 128K context:
 
 | Preset option | `serve_tinker.py` argv |
 |---|---|
@@ -163,9 +159,9 @@ Through `run_qwen3_6_35b_a3b_gateway.py serve` its options give:
 | `--extra-env-vars NCCL_DEBUG=INFO` | `NCCL_DEBUG=INFO` in the Ray job's environment |
 | `EXTRA_ARGS` | appended last, so they win: `--sglang-attention-backend fa3`, `--lr 1e-6` (the optimizer's initial lr; every `optim_step` sends its own Adam parameters), `--router-policy cache_aware --router-balance-abs-threshold 16 --router-balance-rel-threshold 1.5` |
 
-`muse-glimmer-30b-128k` (5 nodes, `TRAIN_NODES=3`) and `muse-glimmer-30b-64k` (2 nodes) serve
-meta-models/Muse-Glimmer-30B at `a4e59da5`. They need the overlay of `deploy/abci/overlays/muse-glimmer`
-(`ROOTFS`, `EXTRA_SITE` and an `HF_HOME` with the snapshot, as job variables):
+`muse-glimmer-30b-128k` (5 nodes, `TRAIN_NODES=2` or `3`) and `muse-glimmer-30b-64k` (2 nodes) serve
+`meta-models/Muse-Glimmer-30B` at `a4e59da5`. They require a Megatron-Bridge build with the
+builder-backed Glimmer bridge, matching Megatron-LM, and `transformers>=5.15`:
 
 | Preset option | `serve_tinker.py` argv |
 |---|---|

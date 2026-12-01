@@ -16,8 +16,7 @@ repo root; this directory holds the operator-facing docs.
 | `docs/fork/r3-trainer.md` | R3 on the trainer: replay context manager around each pass, natural fallback for uncovered rows, SP note |
 | `docs/fork/fused-lm-head.md` | the fused chunked fp32 lm head (`--fused-lm-head-logprobs`): numerics parity with `--sglang-enable-fp32-lm-head`, memory, requirements, validation |
 | `docs/fork/mfu.md` | the FLOPs model behind `actor_train_mfu` (GDN linear attention, output gate, MTP), Qwen3.6 numbers, sanity band |
-| `docs/fork/deploy-pbs-15node.md` | the N-node ABCI job: topology and roles, Toolathlon services, secrets, teardown, client restart/resume, dry runs |
-| `deploy/abci/README.md` | ABCI runbook: image pull, rootfs, gateway launch, endpoint file, clients, logs, stop |
+| `deploy/README.md` | general multi-node deployment guide: Ray layout, model gateway recipes (Inkling-2-Mini, Muse-Glimmer-30B, Qwen3.6/3.8), health/resume, client probes |
 | `docs/examples/multi-lora.md` | protocol notes for the multi-LoRA gateway (upstream doc, kept in step by P1) |
 | `.claude/skills/upstream-sync/SKILL.md` | the upstream-sync procedure and conflict policy |
 
@@ -148,7 +147,7 @@ checkpoint routes, with a `{"detail": "..."}` body on errors:
 
 ## Where to start
 
-1. Read `FORK.md`, then `deploy/abci/README.md` to bring up a gateway.
+1. Read `FORK.md`, then `deploy/README.md` to bring up a gateway.
 2. Run `deploy/clients/tinker_sdk_smoke.py` against it (PASS/FAIL per check).
 3. Run the acceptance recipes in `docs/fork/acceptance.md`.
 4. To pull upstream changes, use the `upstream-sync` skill or

@@ -1,19 +1,15 @@
 # Acceptance runs
 
 Two unmodified clients must train against the gateway, in both `lora` and
-`full` mode, on Qwen3-4B-Instruct-2507 with two 8xH200 ABCI nodes (8 train
+`full` mode, on Qwen3-4B-Instruct-2507 across two 8xH200 nodes (8 train
 GPUs + 8 SGLang engines), and the training MFU reported by the gateway must
-exceed 12%. Clients run on the gateway job's head node through `CLIENT_SCRIPT` (see
-`deploy/abci/README.md` section 4; the launchers refuse login nodes); commands are typed in the fork checkout;
-`P=/groups/gai51740/aci18912it/miles-tinker`.
+exceed 12% (see `deploy/README.md` for bringing up a gateway; client scripts refuse login nodes).
 
 ## 0. Bring up a gateway and smoke it
 
 ```bash
-qsub -v MODE=lora,RUN_NAME=gw-lora deploy/abci/tinker_gateway.pbs      # or MODE=full,RUN_NAME=gw-full
-E=$P/name-resolve/gw-lora.endpoint; until [ -f $E ]; do sleep 30; done; cat $E
-tail -f $P/jobs/gw-lora/launcher.log                                    # wait for "gateway healthy"
-/home/aci18912it/miles-tinker/cookbook-venv/bin/python deploy/clients/tinker_sdk_smoke.py --endpoint-file $E --lora-rank 16
+# Bring up a lora or full gateway (see deploy/README.md) and point $E at its endpoint file, then:
+python deploy/clients/tinker_sdk_smoke.py --endpoint-file $E --lora-rank 16
 ```
 
 The SDK smoke prints one `PASS`/`FAIL` line per check (create client, 3x

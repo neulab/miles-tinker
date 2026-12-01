@@ -16,8 +16,7 @@ heads, and a vision tower that stays frozen: TP4 training (TP up to 8, the KV
 heads replicated past 2), TP2 engines (four per node), no routing replay, no
 context parallelism (megatron-bridge's Glimmer model slices its own input for
 CP, which miles pre-shards). It needs a megatron-bridge with the builder-backed
-Glimmer bridge, the Megatron-LM APIs it uses, and transformers 5.15 (the
-overlay of ``deploy/abci/overlays/muse-glimmer``); the fused head applies its
+Glimmer bridge, the Megatron-LM APIs it uses, and transformers 5.15; the fused head applies its
 logit multiplier and softcap. Glimmer's position limit is 131072, so a 128K
 gateway takes ``--context-len 131066`` (the engines get 6 tokens more).
 

@@ -49,7 +49,7 @@ cross_entropy weight on the second half only, so its gradient reaches the first
 half through the GatedDeltaNet state handoff) and the forward of the datums in a
 permuted order (different packing: the run's own noise floor).
 
-Example (``run`` inside each gateway job, e.g. CLIENT_SCRIPT=deploy/abci/clients/cp_parity.sh; ``compare``
+Example (``run`` inside each gateway job; ``compare``
 anywhere, it reads only the dumps):
   $PY deploy/clients/tinker_cp_parity.py run --base-model Qwen/Qwen3.5-4B --cp 2 --tp 1 --out $JOBDIR/parity-cp2.json
   python3 deploy/clients/tinker_cp_parity.py compare parity-cp1.json parity-cp2.json --cp 2 --noise parity-tp2.json
