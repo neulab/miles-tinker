@@ -82,8 +82,12 @@ class ScriptArgs(U.ExecuteTrainConfig):
     sglang_moe_runner_backend: str | None = None
     sglang_disable_custom_all_reduce: bool | None = None
     sglang_page_size: int = 128
-    sglang_chunked_prefill_size: int = 8192
+    sglang_chunked_prefill_size: int = 16384
     sglang_max_running_requests: int = 256
+    # Tighter cache-aware load-balancing thresholds prevent shared-prefix agentic
+    # rollouts from piling up onto a single engine (sglang_router defaults to 64 / 1.5).
+    router_balance_abs_threshold: int = 6
+    router_balance_rel_threshold: float = 1.2
 
     tinker_port: int = 10613
     extra_args: str = ""
@@ -192,6 +196,8 @@ def serve(args: ScriptArgs):
         "--sglang-bf16-gemm-backend torch "
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
+        f"--router-balance-abs-threshold {args.router_balance_abs_threshold} "
+        f"--router-balance-rel-threshold {args.router_balance_rel_threshold} "
         "--sglang-decode-log-interval 1000 "
     )
 
