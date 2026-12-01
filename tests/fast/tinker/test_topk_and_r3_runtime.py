@@ -1,0 +1,353 @@
+"""Unit tests for TopkCache and MilesBackend handle-less R3 + top-K score_centering wiring."""
+
+import base64
+
+import numpy as np
+import pybase64
+import pytest
+import torch
+
+from miles.tinker.core.types import UserInputError
+from miles.tinker.routing_cache import UNCOVERED, RoutingCache
+from miles.tinker.runtime import ROUTING_POLICY_NATURAL, ROUTING_POLICY_STRICT, MilesBackend
+from miles.tinker.topk_cache import TopkCache, TopkCaptureError, decode_output_top_logprobs
+from tinker import types as tinker_types
+
+
+def _flat_topk_meta(
+    gen_tokens: list[int],
+    gen_logps: list[float],
+    ids: np.ndarray,
+    logps: np.ndarray,
+    *,
+    routed_experts: np.ndarray | None = None,
+) -> dict:
+    meta = {
+        "finish_reason": {"type": "stop"},
+        "output_token_logprobs": [[lp, tok] for tok, lp in zip(gen_tokens, gen_logps, strict=True)],
+        "output_top_logprobs_shape": list(ids.shape),
+        "output_top_logprobs_null_prefix": 0,
+        "output_top_logprobs_idx_flat_b64": base64.b64encode(
+            np.asarray(ids, dtype="<i4").tobytes()
+        ).decode("ascii"),
+        "output_top_logprobs_idx_flat_b64_dtype": "int32",
+        "output_top_logprobs_val_flat_b64": base64.b64encode(
+            np.asarray(logps, dtype="<f4").tobytes()
+        ).decode("ascii"),
+        "output_top_logprobs_val_flat_b64_dtype": "float32",
+    }
+    if routed_experts is not None:
+        meta["routed_experts"] = pybase64.b64encode(np.asarray(routed_experts, dtype=np.int32).tobytes()).decode(
+            "ascii"
+        )
+    return {"meta_info": meta}
+
+
+class TestTopkCache:
+    def test_decode_flat_and_list_formats(self):
+        ids = np.array([[10, 11, 12], [20, 21, 22]], dtype=np.int32)
+        logps = np.array([[-0.2, -1.5, -3.0], [-0.5, -1.2, -2.5]], dtype=np.float32)
+        resp = _flat_topk_meta([10, 20], [-0.2, -0.5], ids, logps)
+
+        dec_ids, dec_logps = decode_output_top_logprobs(resp["meta_info"], k=2)
+        np.testing.assert_array_equal(dec_ids, ids[:, :2])
+        np.testing.assert_allclose(dec_logps, logps[:, :2])
+
+        # List fallback format
+        list_meta = {
+            "output_token_logprobs": [[-0.2, 10], [-0.5, 20]],
+            "output_top_logprobs": [
+                [(-0.2, 10), (-1.5, 11)],
+                [(-0.5, 20)],  # shorter than k -> padded with -1 / -inf
+            ],
+        }
+        l_ids, l_logps = decode_output_top_logprobs(list_meta, k=2)
+        np.testing.assert_array_equal(l_ids, np.array([[10, 11], [20, -1]], dtype=np.int32))
+        assert l_logps[0, 0] == pytest.approx(-0.2)
+        assert l_logps[1, 1] == float("-inf")
+
+        with pytest.raises(TopkCaptureError, match="fewer than k=4"):
+            decode_output_top_logprobs(resp["meta_info"], k=4)
+
+    def test_single_and_multiturn_index_alignment(self):
+        cache = TopkCache(topk=2, prefix_stride=4)
+
+        # Turn 1: prompt len 4, generated len 2 -> full len 6 (target indices 3..4)
+        p1 = [1, 2, 3, 4]
+        g1 = [10, 11]
+        ids1 = np.array([[10, 100], [11, 101]], dtype=np.int32)
+        lp1 = np.array([[-0.1, -2.0], [-0.2, -2.1]], dtype=np.float32)
+        cache.record("tenant-a", p1, g1, ids1, lp1)
+
+        # Turn 2: prompt = p1 + g1 + obs(2 tokens) = len 8, generated len 3 -> full len 11 (target indices 7..9)
+        obs1 = [50, 51]
+        p2 = p1 + g1 + obs1
+        g2 = [20, 21, 22]
+        ids2 = np.array([[20, 200], [21, 201], [22, 202]], dtype=np.int32)
+        lp2 = np.array([[-0.3, -3.0], [-0.4, -3.1], [-0.5, -3.2]], dtype=np.float32)
+        cache.record("tenant-a", p2, g2, ids2, lp2)
+
+        full_seq = p2 + g2  # len 11 -> target_len 10
+        out = cache.materialize("tenant-a", full_seq)
+        assert out is not None
+        out_ids, out_lp = out
+        assert out_ids.shape == (10, 2)
+        assert out_lp.shape == (10, 2)
+
+        # Prompt positions [0..2]: padded (-1, -inf)
+        assert np.all(out_ids[:3] == -1)
+        assert np.all(np.isneginf(out_lp[:3]))
+        # Turn 1 generated targets [3..4] predict g1 = [10, 11]
+        np.testing.assert_array_equal(out_ids[3:5], ids1)
+        np.testing.assert_allclose(out_lp[3:5], lp1)
+        # Observation positions [5..6] predict obs1 = [50, 51]: padded (-1, -inf)
+        assert np.all(out_ids[5:7] == -1)
+        assert np.all(np.isneginf(out_lp[5:7]))
+        # Turn 2 generated targets [7..9] predict g2 = [20, 21, 22]
+        np.testing.assert_array_equal(out_ids[7:10], ids2)
+        np.testing.assert_allclose(out_lp[7:10], lp2)
+
+        # Tenant isolation
+        assert cache.materialize("tenant-b", full_seq) is None
+
+    def test_longest_prefix_fallback_for_trailing_obs_and_truncation(self):
+        cache = TopkCache(topk=2, prefix_stride=4)
+        p1 = [1, 2, 3, 4]
+        g1 = [10, 11, 12]
+        ids1 = np.array([[10, 110], [11, 111], [12, 112]], dtype=np.int32)
+        lp1 = np.array([[-0.1, -1.0], [-0.2, -1.1], [-0.3, -1.2]], dtype=np.float32)
+        cache.record("t", p1, g1, ids1, lp1)
+
+        # Datum with trailing observation [90, 91] appended after Turn 1
+        with_obs = cache.materialize("t", p1 + g1 + [90, 91])
+        assert with_obs is not None
+        ids_obs, lp_obs = with_obs
+        assert ids_obs.shape == (8, 2)
+        np.testing.assert_array_equal(ids_obs[3:6], ids1)
+        assert np.all(ids_obs[6:] == -1)
+
+        # Datum truncated before final generated token
+        truncated = cache.materialize("t", p1 + g1[:2])
+        assert truncated is not None
+        ids_tr, _ = truncated
+        assert ids_tr.shape == (5, 2)
+        np.testing.assert_array_equal(ids_tr[3:5], ids1[:2])
+        assert cache.stats()["prefix_fallback_hits"] == 2
+
+    def test_ttl_and_lru_eviction_respect_children(self):
+        now = [0.0]
+        cache = TopkCache(topk=2, max_bytes=10_000, ttl_s=10.0, prefix_stride=4, clock=lambda: now[0])
+        p1 = [1, 2, 3, 4]
+        g1 = [10, 11]
+        ids = np.ones((2, 2), dtype=np.int32)
+        lps = -np.ones((2, 2), dtype=np.float32)
+        cache.record("t", p1, g1, ids, lps)
+        now[0] = 5.0
+        cache.record("t", p1 + g1 + [50, 51], [20, 21], ids, lps)
+        assert len(cache) == 2
+
+        # At t=11, parent is past TTL (11 > 10) but child is alive (11 - 5 < 10) -> parent stays!
+        now[0] = 11.0
+        cache.sweep()
+        assert len(cache) == 2
+
+        # At t=16, child expires -> parent loses its last child and cascades out too!
+        now[0] = 16.0
+        cache.sweep()
+        assert len(cache) == 0
+
+
+async def test_miles_backend_handleless_r3_and_topk_score_centering(monkeypatch):
+    routing = RoutingCache(num_layers=2, topk=2, num_experts=8, prefix_stride=4)
+    topk_cache = TopkCache(topk=2, prefix_stride=4)
+
+    posted_bodies: list[dict] = []
+
+    p1 = [1, 2, 3, 4]
+    g1 = [10, 11]
+    r1 = np.arange(5 * 2 * 2, dtype=np.int32).reshape(5, 2, 2) % 8
+    ids1 = np.array([[10, 12], [11, 13]], dtype=np.int32)
+    lp1 = np.array([[-0.2, -1.5], [-0.3, -1.6]], dtype=np.float32)
+
+    obs = [50, 51]
+    p2 = p1 + g1 + obs
+    g2 = [20, 21]
+    r2_full = np.concatenate([r1, (np.arange(4 * 2 * 2, dtype=np.int32).reshape(4, 2, 2) + 3) % 8], axis=0)
+    ids2 = np.array([[20, 22], [21, 23]], dtype=np.int32)
+    lp2 = np.array([[-0.4, -1.7], [-0.5, -1.8]], dtype=np.float32)
+
+    responses_queue = [
+        _flat_topk_meta(g1, [-0.2, -0.3], ids1, lp1, routed_experts=r1),
+        _flat_topk_meta(g2, [-0.4, -0.5], ids2, lp2, routed_experts=r2_full),
+    ]
+
+    async def fake_post(url, body):
+        posted_bodies.append(body)
+        return responses_queue.pop(0)
+
+    monkeypatch.setattr("miles.tinker.runtime.post", fake_post)
+
+    class _FakeTrainer:
+        def __init__(self):
+            self.alive = True
+
+        async def has_alive_cell(self):
+            return self.alive
+
+    trainer = _FakeTrainer()
+    backend = MilesBackend(
+        trainer=trainer,
+        router_url="http://router",
+        lora_layout=None,
+        train_mode="full",
+        routing_cache=routing,
+        routing_policy=ROUTING_POLICY_STRICT,
+        full_routing_capture=True,
+        topk_cache=topk_cache,
+        deterministic_inference=True,
+    )
+    assert backend.uses_tenant_caches is True
+    assert await backend.health_problem() is None
+    trainer.alive = False
+    assert "trainer is dead" in (await backend.health_problem())
+
+    sample_params = tinker_types.SamplingParams(max_tokens=4).model_dump()
+    res1 = await backend.sample(
+        {
+            "tenant": "alice",
+            "prompt_tokens": p1,
+            "sampling_params": sample_params,
+            "num_samples": 1,
+            "prompt_logprobs": False,
+            "topk_prompt_logprobs": 0,
+        },
+        lora_name=None,
+    )
+    res2 = await backend.sample(
+        {
+            "tenant": "alice",
+            "prompt_tokens": p2,
+            "sampling_params": sample_params,
+            "num_samples": 1,
+            "prompt_logprobs": False,
+            "topk_prompt_logprobs": 0,
+        },
+        lora_name=None,
+    )
+
+    # Clean standard Tinker responses: NO routing_id leaked to client!
+    assert "routing_id" not in res1["sequences"][0]
+    assert "routing_id" not in res2["sequences"][0]
+    # Requests set deterministic seed, no_stop_trim, R3, and flat output top-K!
+    assert posted_bodies[0]["return_routed_experts"] is True
+    assert posted_bodies[0]["top_logprobs_num"] == 2
+    assert posted_bodies[0]["return_flat_raw_output_top_logprobs"] is True
+    assert posted_bodies[0]["return_flat_raw_top_logprobs_b64"] is True
+    assert posted_bodies[0]["sampling_params"]["no_stop_trim"] is True
+    assert "sampling_seed" in posted_bodies[0]["sampling_params"]
+
+    # Now run forward_backward with score_centering — handle-less!
+    captured_train_data: dict = {}
+
+    async def fake_call_trainer(method, batch_id, train_data):
+        captured_train_data.update(train_data)
+        return [
+            {
+                "per_datum": [
+                    {
+                        "sample_index": 0,
+                        "loss": 1.25,
+                        "logprobs": torch.tensor([-0.1] * 9),
+                        "metrics": {"sc_active_tokens": 4.0, "sc_head_mass": 3.6},
+                    }
+                ]
+            }
+        ]
+
+    backend._call_trainer = fake_call_trainer
+    full_tokens = p2 + g2
+    datum = {
+        "tenant": "alice",
+        "tokens": full_tokens,
+        "target_len": len(full_tokens) - 1,
+        "target_tokens": full_tokens[1:],
+        "sampling_logprobs": [0.0] * (len(full_tokens) - 1),
+        "advantages": [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+    }
+    outputs = await backend.forward_backward(
+        batch_id=1,
+        slot_datums=[(0, datum)],
+        loss_fn="score_centering",
+        loss_fn_config={"score_centering_is": "tis", "tis_clip": 2.0},
+    )
+
+    # Verify handle-less R3 and multi-turn top-K were materialized cleanly onto train_data!
+    assert "rollout_routed_experts" in captured_train_data
+    np.testing.assert_array_equal(captured_train_data["rollout_routed_experts"][0], r2_full)
+    assert "rollout_topk_token_ids" in captured_train_data
+    assert "rollout_topk_log_probs" in captured_train_data
+    mat_ids = captured_train_data["rollout_topk_token_ids"][0]
+    mat_lp = captured_train_data["rollout_topk_log_probs"][0]
+    np.testing.assert_array_equal(mat_ids[3:5], ids1)
+    np.testing.assert_array_equal(mat_ids[7:9], ids2)
+    assert np.all(mat_ids[:3] == -1) and np.all(mat_ids[5:7] == -1)
+    np.testing.assert_allclose(mat_lp[3:5], lp1)
+    np.testing.assert_allclose(mat_lp[7:9], lp2)
+    # Verify per-datum metrics survived unpacking!
+    assert outputs[0]["metrics"] == {"sc_active_tokens": 4.0, "sc_head_mass": 3.6}
+
+    # Strict R3 policy rejects an uncached datum with UserInputError
+    uncached = {**datum, "tokens": [99, 98, 97, 96], "target_len": 3, "target_tokens": [98, 97, 96]}
+    with pytest.raises(UserInputError, match="no routing is cached"):
+        await backend.forward_backward(2, [(0, uncached)], "score_centering", {})
+
+    # Natural R3 policy fills UNCOVERED (-1) and proceeds
+    backend.routing_policy = ROUTING_POLICY_NATURAL
+    captured_train_data.clear()
+    await backend.forward_backward(3, [(0, uncached)], "score_centering", {})
+    assert np.all(captured_train_data["rollout_routed_experts"][0] == UNCOVERED)
+
+
+@pytest.mark.asyncio
+async def test_push_base_weights_forwards_failed_cell_ids():
+    class _Info:
+        snapshot_cell_id_to_hashes = {"cell-0": "h0", "cell-1": "h1"}
+
+    class _Output:
+        failed_cell_ids = ("cell-1",)
+
+    class _Trainer:
+        async def update_weights(self, *, info):
+            assert info is info_obj
+            return _Output()
+
+    class _InferenceController:
+        def __init__(self):
+            self.end_kwargs = None
+
+        async def start_update_weights(self):
+            return info_obj
+
+        async def abort_update_weights(self):
+            raise AssertionError("abort should not be called on success")
+
+        async def end_update_weights(self, *, snapshot_cell_id_to_hashes, failed_cell_ids):
+            self.end_kwargs = {
+                "snapshot_cell_id_to_hashes": snapshot_cell_id_to_hashes,
+                "failed_cell_ids": failed_cell_ids,
+            }
+
+    info_obj = _Info()
+    ic = _InferenceController()
+    backend = MilesBackend(
+        trainer=_Trainer(),
+        router_url="http://router",
+        lora_layout=None,
+        train_mode="full",
+        inference_controller=ic,
+    )
+    await backend._push_base_weights()
+    assert ic.end_kwargs == {
+        "snapshot_cell_id_to_hashes": {"cell-0": "h0", "cell-1": "h1"},
+        "failed_cell_ids": ("cell-1",),
+    }

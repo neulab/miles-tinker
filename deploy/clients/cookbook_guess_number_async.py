@@ -6,7 +6,7 @@ dataset and ``train.Config`` with ``AsyncConfig(max_steps_off_policy, groups_per
 Acceptance run A of the fork (docs/fork/acceptance.md).
 
 Args (chz ``key=value`` syntax):
-  endpoint_file: file holding ``http://host:port`` (written by deploy/abci/tinker_gateway.pbs).
+  endpoint_file: file holding ``http://host:port`` for the running gateway.
   base_url: gateway URL; used when endpoint_file is not given.
   log_path: run directory (metrics.jsonl, checkpoints.jsonl); deleted first per behavior_if_log_dir_exists.
   learning_rate: 3e-5 for a LoRA gateway; use 1e-6 against a full fine-tuning gateway.
