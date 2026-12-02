@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from contextlib import contextmanager
 
@@ -64,6 +65,13 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         assert isinstance(args.backend, TorchtitanArgsNamespace)
         compat.install()
         super()._init_common(args, role, with_ref, with_opd_teacher=with_opd_teacher)
+        mem_frac_raw = os.environ.get("MILES_TORCH_MEMORY_FRACTION")
+        if mem_frac_raw and torch.cuda.is_available():
+            mem_frac = float(mem_frac_raw)
+            if not (0.0 < mem_frac <= 1.0):
+                raise ValueError(f"MILES_TORCH_MEMORY_FRACTION must be in (0, 1], got {mem_frac_raw!r}")
+            torch.cuda.set_per_process_memory_fraction(mem_frac)
+            logger.info("Set per-process GPU memory fraction to %.3f (MILES_TORCH_MEMORY_FRACTION)", mem_frac)
         assert indep_dp_info.quorum_id == 0
         assert indep_dp_store_addr is None
 

@@ -622,12 +622,48 @@ def test_inkling2_gateway_launcher_fused_lm_head_flags(monkeypatch):
 
     args_on = launcher.ScriptArgs()
     assert args_on.fused_lm_head is True
-    assert args_on.fused_lm_head_chunk_size == 1024
+    assert args_on.fused_lm_head_chunk_size == 4096
+    assert args_on.titan_fsdp_gather_once is True
     launcher.serve()
-    assert "--fused-lm-head-logprobs --fused-lm-head-chunk-size 1024" in captured[-1]
+    assert "--fused-lm-head-logprobs --fused-lm-head-chunk-size 4096" in captured[-1]
+    assert "--titan-fsdp-gather-once" in captured[-1]
 
-    launcher.serve(fused_lm_head_chunk_size=512)
+    launcher.serve(fused_lm_head_chunk_size=512, titan_fsdp_gather_once=False)
     assert "--fused-lm-head-logprobs --fused-lm-head-chunk-size 512" in captured[-1]
+    assert "--titan-fsdp-gather-once" not in captured[-1]
 
     launcher.serve(fused_lm_head=False)
     assert "--fused-lm-head-logprobs" not in captured[-1]
+
+
+def test_inkling2_gateway_launcher_rocm_tp_ep_and_gemm_flags(monkeypatch):
+    from examples.tinker import run_inkling2_mini_gateway as launcher
+
+    captured: list[tuple[str, dict[str, str]]] = []
+
+    class _FakeBackend:
+        def execute_train(self, *, train_args, extra_env_vars, **_kw):
+            captured.append((train_args, dict(extra_env_vars)))
+
+    monkeypatch.setattr(launcher.ScriptArgs, "create_backend", lambda self: _FakeBackend())
+    monkeypatch.setenv("SGLANG_USE_AITER", "1")
+    monkeypatch.setenv("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
+
+    # CUDA default keeps explicit --sglang-bf16-gemm-backend torch and omits --sglang-ep-size for TP1.
+    launcher.serve(hardware="cuda")
+    cuda_args, _ = captured[-1]
+    assert "--sglang-bf16-gemm-backend torch" in cuda_args
+    assert "--sglang-ep-size" not in cuda_args
+
+    # ROCm TP4 defaults EP=4, leaves bf16 GEMM backend on SGLang auto, and forwards ROCm env vars.
+    launcher.serve(hardware="rocm", rollout_num_gpus=24, rollout_num_gpus_per_engine=4)
+    rocm_args, rocm_env = captured[-1]
+    assert "--rollout-num-gpus-per-engine 4" in rocm_args
+    assert "--sglang-ep-size 4" in rocm_args
+    assert "--sglang-bf16-gemm-backend" not in rocm_args
+    assert rocm_env["SGLANG_USE_AITER"] == "1"
+    assert rocm_env["ROCM_QUICK_REDUCE_QUANTIZATION"] == "NONE"
+
+    # Explicit EP=1 override omits --sglang-ep-size.
+    launcher.serve(hardware="rocm", rollout_num_gpus=24, rollout_num_gpus_per_engine=4, sglang_ep_size=1)
+    assert "--sglang-ep-size" not in captured[-1][0]
