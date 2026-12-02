@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import logging
+import os
 from contextlib import suppress
 
 import uvicorn
@@ -211,9 +213,19 @@ async def serve(args, *, disposer: Disposer):
 
     server = uvicorn.Server(
         uvicorn.Config(
-            build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
+            build_app(service),
+            host=args.tinker_server_host,
+            port=args.tinker_server_port,
+            log_level="info",
+            access_log=False,
         )
     )
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        # Freeze startup modules/types out of cyclic GC and relax gen-2 thresholds so
+        # high-rate heartbeat/sample traffic does not trigger stop-the-world GC pauses.
+        gc.collect()
+        gc.freeze()
+        gc.set_threshold(50_000, 20, 20)
     logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever

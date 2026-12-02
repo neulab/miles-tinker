@@ -94,6 +94,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     router_balance_rel_threshold: float = 1.2
 
     tinker_port: int = 10613
+    max_concurrent_samples: int | None = None
     extra_args: str = ""
     extra_env_vars: str = ""
 
@@ -131,6 +132,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.unit_token_budget is None:
             train_gpus = self.actor_num_nodes * self.actor_num_gpus_per_node
             self.unit_token_budget = max(self.max_tokens_per_datum * 10, self.max_tokens_per_gpu * train_gpus)
+        if self.max_concurrent_samples is None:
+            self.max_concurrent_samples = max(512, self.rollout_num_gpus * 32)
 
 
 @app.command()
@@ -194,6 +197,7 @@ def serve(args: ScriptArgs):
         f"--tinker-base-model {args.model_name} "
         f"--tinker-max-tokens-per-datum {args.max_tokens_per_datum} "
         f"--tinker-unit-token-budget {args.unit_token_budget} "
+        f"--tinker-max-concurrent-samples {args.max_concurrent_samples} "
     )
 
     topk_args = (

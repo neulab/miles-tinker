@@ -697,7 +697,15 @@ class MilesBackend:
 
         for sequence, (gen_ids, gen_logps) in zip(sequences, decoded, strict=True):
             try:
-                topk_cache.record(tenant, prompt_tokens, sequence["tokens"], gen_ids, gen_logps)
+                await loop.run_in_executor(
+                    self._cache_executor,
+                    topk_cache.record,
+                    tenant,
+                    prompt_tokens,
+                    sequence["tokens"],
+                    gen_ids,
+                    gen_logps,
+                )
             except TopkCaptureError as error:
                 return f"top-K capture rejected: {error}"
         return None

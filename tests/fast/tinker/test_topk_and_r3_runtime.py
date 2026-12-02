@@ -156,6 +156,51 @@ class TestTopkCache:
         cache.sweep()
         assert len(cache) == 0
 
+    def test_prefix_index_is_gc_untracked_and_incremental_on_long_chains(self):
+        import gc
+
+        cache = TopkCache(topk=2, prefix_stride=256)
+        p1 = list(range(1000))
+        g1 = [2000 + i for i in range(10)]  # total 1010 (between cuts 768 and 1024)
+        ids1 = np.full((10, 2), 1, dtype=np.int32)
+        lp1 = np.full((10, 2), -0.5, dtype=np.float32)
+        e1 = cache.record("t", p1, g1, ids1, lp1)
+
+        # Turn 2 extends turn 1 by 10 tokens (sub-stride continuation: 1010 -> 1020, still < 1024)
+        p2 = p1 + g1 + [3000, 3001]
+        g2 = [4000 + i for i in range(8)]  # total 1020
+        ids2 = np.full((8, 2), 2, dtype=np.int32)
+        lp2 = np.full((8, 2), -0.25, dtype=np.float32)
+        e2 = cache.record("t", p2, g2, ids2, lp2)
+
+        # Turn 3 extends turn 2 past 1024
+        p3 = p2 + g2 + [5000 + i for i in range(20)]  # 1040
+        g3 = [6000 + i for i in range(10)]  # total 1050
+        ids3 = np.full((10, 2), 3, dtype=np.int32)
+        lp3 = np.full((10, 2), -0.1, dtype=np.float32)
+        e3 = cache.record("t", p3, g3, ids3, lp3)
+
+        # Child entries skip redundant pre-anchor cuts (e1 indexed 9 cuts; e2/e3 only anchor + tail)
+        assert len(cache._entries[e2].cut_keys) < len(cache._entries[e1].cut_keys)
+        assert len(cache._entries[e3].cut_keys) < len(cache._entries[e1].cut_keys)
+
+        # Full chain resolves every turn including the sub-stride turn 2
+        res = cache.materialize("t", p3 + g3)
+        assert res is not None
+        out_ids, _ = res
+        np.testing.assert_array_equal(out_ids[999:1009], ids1)
+        np.testing.assert_array_equal(out_ids[1011:1019], ids2)
+        np.testing.assert_array_equal(out_ids[1039:1049], ids3)
+
+        # Prefix index keys, values, and cut_keys tuples are untracked by cyclic GC
+        gc.collect()
+        gc.collect()
+        for key, vals in cache._by_prefix.items():
+            assert not gc.is_tracked(key)
+            assert not gc.is_tracked(vals)
+        for entry in cache._entries.values():
+            assert not gc.is_tracked(entry.cut_keys)
+
 
 async def test_miles_backend_handleless_r3_and_topk_score_centering(monkeypatch):
     routing = RoutingCache(num_layers=2, topk=2, num_experts=8, prefix_stride=4)
