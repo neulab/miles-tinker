@@ -320,19 +320,37 @@ def score_centering_loss_function(
         max_k = 0
         for i, (logits_chunk, tokens_chunk, response_indices) in enumerate(chunks):
             mask = _as_tensor_like(local_masks_raw[i], logits_chunk).float()
-            active_mask = mask > 0
+            adv = torch.as_tensor(local_advantages[i], dtype=torch.float32, device=logits.device).detach()
+            if topk_ids_list is not None and topk_logps_list is not None and topk_ids_list[i] is not None:
+                raw_ids = torch.as_tensor(topk_ids_list[i])
+                raw_logps = torch.as_tensor(topk_logps_list[i])
+                if isinstance(response_indices, range):
+                    sl = slice(response_indices.start, response_indices.stop, response_indices.step)
+                    local_ids = raw_ids[sl]
+                    local_logps = raw_logps[sl]
+                else:
+                    pos_idx = torch.as_tensor(list(response_indices), dtype=torch.long, device=raw_ids.device)
+                    local_ids = raw_ids[pos_idx]
+                    local_logps = raw_logps[pos_idx]
+                has_cand = (local_ids >= 0).any(dim=-1).to(device=logits.device)
+            else:
+                local_ids = None
+                local_logps = None
+                has_cand = torch.zeros(logits_chunk.shape[0], dtype=torch.bool, device=logits.device)
+
+            # In Tinker, loss_masks is all-ones for every non-padding datum; prompt/tool tokens are
+            # masked by advantages == 0 and topk_ids == -1. Filter to scored tokens so the fused LM
+            # head skips inactive prompt/tool positions (~75-85% of multi-turn agent trajectories).
+            active_mask = (mask > 0) & ((adv != 0) | has_cand)
             active_idx = active_mask.nonzero(as_tuple=False).squeeze(-1)
             n_act = int(active_idx.numel())
-            if topk_ids_list is not None and topk_logps_list is not None and topk_ids_list[i] is not None:
+            if local_ids is not None:
                 if n_act > 0:
-                    pos_list = list(response_indices)
-                    act_pos = torch.as_tensor(
-                        [pos_list[j] for j in active_idx.tolist()], dtype=torch.long
-                    )
-                    cand_ids_act = torch.as_tensor(topk_ids_list[i], dtype=torch.long)[act_pos].to(logits.device)
-                    cand_logps_act = torch.as_tensor(topk_logps_list[i], dtype=torch.float32)[act_pos].to(logits.device)
+                    act_for_ids = active_idx if local_ids.device == active_idx.device else active_idx.to(device=local_ids.device)
+                    cand_ids_act = local_ids[act_for_ids].to(device=logits.device, dtype=torch.long)
+                    cand_logps_act = local_logps[act_for_ids].to(device=logits.device, dtype=torch.float32)
                 else:
-                    k_i = int(torch.as_tensor(topk_ids_list[i]).shape[-1])
+                    k_i = int(local_ids.shape[-1])
                     cand_ids_act = torch.empty((0, k_i), dtype=torch.long, device=logits.device)
                     cand_logps_act = torch.empty((0, k_i), dtype=torch.float32, device=logits.device)
             else:
@@ -340,7 +358,7 @@ def score_centering_loss_function(
                 cand_logps_act = torch.empty((n_act, 0), dtype=torch.float32, device=logits.device)
             max_k = max(max_k, int(cand_ids_act.shape[1]))
             datum_records.append(
-                (i, logits_chunk.shape[0], mask, active_mask, active_idx, n_act, cand_ids_act, cand_logps_act)
+                (i, logits_chunk.shape[0], mask, adv, active_idx, n_act, cand_ids_act, cand_logps_act)
             )
             if n_act > 0:
                 packed_hidden_parts.append(logits_chunk.index_select(0, active_idx))
@@ -374,7 +392,7 @@ def score_centering_loss_function(
         zero_anchor = packed_selected.sum() * 0.0
 
         offset = 0
-        for i, resp_len, mask, active_mask, active_idx, n_act, cand_ids_act, cand_logps_act in datum_records:
+        for i, resp_len, mask, adv, active_idx, n_act, cand_ids_act, cand_logps_act in datum_records:
             sel_i = packed_selected[offset : offset + n_act]
             offset += n_act
             train_lp_act = sel_i[:, 0]
@@ -408,7 +426,7 @@ def score_centering_loss_function(
 
             mask_act = mask.index_select(0, active_idx)
             rollout_lp_act = _as_tensor_like(batch["rollout_log_probs"][i], train_lp_act).detach().index_select(0, active_idx)
-            adv_act = _as_tensor_like(local_advantages[i], train_lp_act).detach().index_select(0, active_idx)
+            adv_act = adv.index_select(0, active_idx)
             head_mask_act = cand_ids_act >= 0
 
             token_loss, sc_metrics = score_centering_loss(

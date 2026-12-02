@@ -331,10 +331,12 @@ def test_inkling2_score_centering_fused_matches_unfused_and_zeros_padded_grads(c
         )
         loss_fused.backward()
 
-    # Forward log-probs, loss, and metrics match tightly.
+    # Forward log-probs (on active tokens), loss, and metrics match tightly; inactive prompt tokens
+    # (advantages == 0 and topk_ids == -1) are skipped by active-only score_centering packing.
     torch.testing.assert_close(loss_fused, loss_unfused, atol=1e-5, rtol=1e-5)
     for d_f, d_u in zip(out_fused["per_datum"], out_unfused["per_datum"], strict=True):
-        torch.testing.assert_close(d_f["logprobs"], d_u["logprobs"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(d_f["logprobs"][2:], d_u["logprobs"][2:], atol=1e-5, rtol=1e-5)
+        assert torch.all(d_f["logprobs"][:2] == 0.0)
         torch.testing.assert_close(d_f["loss"], d_u["loss"], atol=1e-5, rtol=1e-5)
         for key in d_u["metrics"]:
             assert d_f["metrics"][key] == pytest.approx(d_u["metrics"][key], abs=1e-4, rel=1e-4)
@@ -486,7 +488,11 @@ def test_torchtitan_full_forward_backward_activates_fused_head_without_megatron(
     args_unfused = _make_tinker_args(fused=False)
     out_unfused = titan_full.forward_backward(args_unfused, 2, trainer_unfused, rollout_data, forward_only=False)
     for d_f, d_u in zip(out_train["per_datum"], out_unfused["per_datum"], strict=True):
-        torch.testing.assert_close(d_f["logprobs"], d_u["logprobs"], atol=1e-5, rtol=1e-5)
+        if loss_fn == "score_centering":
+            torch.testing.assert_close(d_f["logprobs"][2:], d_u["logprobs"][2:], atol=1e-5, rtol=1e-5)
+            assert torch.all(d_f["logprobs"][:2] == 0.0)
+        else:
+            torch.testing.assert_close(d_f["logprobs"], d_u["logprobs"], atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(d_f["loss"], d_u["loss"], atol=1e-5, rtol=1e-5)
     w_slack = BF16_ATOL * max(1.0, m_unfused.lm_head.weight.grad.float().abs().max().item())
     torch.testing.assert_close(
@@ -624,16 +630,81 @@ def test_inkling2_gateway_launcher_fused_lm_head_flags(monkeypatch):
     assert args_on.fused_lm_head is True
     assert args_on.fused_lm_head_chunk_size == 4096
     assert args_on.titan_fsdp_gather_once is True
+    assert args_on.balance_data is True
     launcher.serve()
     assert "--fused-lm-head-logprobs --fused-lm-head-chunk-size 4096" in captured[-1]
     assert "--titan-fsdp-gather-once" in captured[-1]
+    assert "--balance-data" in captured[-1]
 
-    launcher.serve(fused_lm_head_chunk_size=512, titan_fsdp_gather_once=False)
+    launcher.serve(fused_lm_head_chunk_size=512, titan_fsdp_gather_once=False, balance_data=False)
     assert "--fused-lm-head-logprobs --fused-lm-head-chunk-size 512" in captured[-1]
     assert "--titan-fsdp-gather-once" not in captured[-1]
+    assert "--balance-data" not in captured[-1]
 
     launcher.serve(fused_lm_head=False)
     assert "--fused-lm-head-logprobs" not in captured[-1]
+
+
+def test_score_centering_active_only_skips_prompt_tokens_under_tinker_all_ones_mask(monkeypatch):
+    """Tinker passes all-ones loss_masks; active-only packing must skip adv==0 & topk_ids==-1 tokens."""
+    unpadded_v, padded_v, hidden_size, softcap = 241, 256, 32, 30.0
+    m_unfused, m_fused = _init_inkling2_pair(
+        seed=707,
+        hidden_size=hidden_size,
+        vocab_size=padded_v,
+        unpadded_vocab_size=unpadded_v,
+        final_logit_softcapping=softcap,
+    )
+    batch = _make_packed_batch(seed=808, t1=12, t2=8, unpadded_vocab_size=unpadded_v, topk=6)
+    # Datum 0: only 3 active tokens (2 with adv!=0 + topk, 1 with adv==0 + topk); Datum 1: all inactive.
+    batch["advantages"][0][:9] = 0.0
+    batch["advantages"][0][9] = 0.0  # adv==0 but still has valid topk candidates -> stays active
+    batch["rollout_topk_token_ids"][0][:9] = -1
+    batch["rollout_topk_log_probs"][0][:9] = float("-inf")
+    batch["advantages"][1][:] = 0.0
+    batch["rollout_topk_token_ids"][1][:] = -1
+    batch["rollout_topk_log_probs"][1][:] = float("-inf")
+
+    total_tokens = sum(batch["total_lengths"])
+    g = torch.Generator().manual_seed(909)
+    hidden_base = (torch.randn(total_tokens, hidden_size, generator=g) * 4.0).to(torch.bfloat16)
+    h_unfused = hidden_base.clone().requires_grad_(True)
+    h_fused = hidden_base.clone().requires_grad_(True)
+
+    logits_unfused = m_unfused.forward_from_hidden(h_unfused).unsqueeze(0)
+    loss_unfused, out_unfused = score_centering_loss_function(
+        _make_tinker_args(fused=False), batch, logits_unfused, sum_of_sample_mean=lambda xs: sum(xs)
+    )
+    loss_unfused.backward()
+
+    projected_rows: list[int] = []
+    orig_selected = fused_lm_head.selected_logprobs
+
+    def _spy_selected(hidden_states, *args, **kwargs):
+        projected_rows.append(int(hidden_states.shape[0]))
+        return orig_selected(hidden_states, *args, **kwargs)
+
+    monkeypatch.setattr(fused_lm_head, "selected_logprobs", _spy_selected)
+
+    args_fused = _make_tinker_args(fused=True, chunk_size=4)
+    with fused_lm_head.maybe_activate(args_fused, [m_fused]):
+        hidden_out = m_fused.forward_from_hidden(h_fused).unsqueeze(0)
+        loss_fused, out_fused = score_centering_loss_function(
+            args_fused, batch, hidden_out, sum_of_sample_mean=lambda xs: sum(xs)
+        )
+        loss_fused.backward()
+
+    assert projected_rows == [3], f"expected only 3 active rows out of 20, got {projected_rows}"
+    torch.testing.assert_close(loss_fused, loss_unfused, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_fused["per_datum"][0]["logprobs"][9:], out_unfused["per_datum"][0]["logprobs"][9:], atol=1e-5, rtol=1e-5)
+    assert torch.all(out_fused["per_datum"][0]["logprobs"][:9] == 0.0)
+    assert torch.all(out_fused["per_datum"][1]["logprobs"] == 0.0)
+    h_slack = BF16_ATOL * max(1.0, h_unfused.grad.float().abs().max().item())
+    torch.testing.assert_close(h_fused.grad.float(), h_unfused.grad.float(), rtol=BF16_RTOL, atol=h_slack)
+    w_slack = BF16_ATOL * max(1.0, m_unfused.lm_head.weight.grad.float().abs().max().item())
+    torch.testing.assert_close(
+        m_fused.lm_head.weight.grad.float(), m_unfused.lm_head.weight.grad.float(), rtol=BF16_RTOL, atol=w_slack
+    )
 
 
 def test_inkling2_gateway_launcher_rocm_tp_ep_and_gemm_flags(monkeypatch):

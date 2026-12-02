@@ -62,6 +62,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     max_tokens_per_gpu: int = 131067
     max_tokens_per_datum: int | None = None
     unit_token_budget: int | None = None
+    balance_data: bool = True
     row_norm_projection: bool = True
     titan_fsdp_gather_once: bool = True
     fused_lm_head: bool = True
@@ -173,6 +174,7 @@ def serve(args: ScriptArgs):
         f"--dp-replicate-size {args.dp_replicate_size} "
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {args.max_tokens_per_gpu} "
+        f"{'--balance-data ' if args.balance_data else ''}"
         "--tinker-train-mode full "
         f"{'--titan-row-norm-projection ' if args.row_norm_projection else ''}"
         f"{'--titan-fsdp-gather-once ' if args.titan_fsdp_gather_once else ''}"
