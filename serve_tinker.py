@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import logging
+import os
 from contextlib import suppress
 
 import uvicorn
@@ -39,7 +41,10 @@ def _build_routing_cache(args, hf_config) -> tuple[RoutingCache | None, bool]:
     num_layers, topk, num_experts = _extract_routing_shape(args, hf_config)
     capture_mode = getattr(args, "tinker_routing_capture_mode", "auto")
     if capture_mode == "auto":
-        capture_mode = "full" if getattr(args, "pause_generation_mode", "in_place") == "retract" else "incremental"
+        # Weight-version-gated incremental capture handles retract-mode weight updates by
+        # invalidating prefix-parent reuse on each base weight push (forcing a fresh full
+        # capture on the first turn after each push and incremental capture within an epoch).
+        capture_mode = "incremental"
     if capture_mode not in ("full", "incremental"):
         raise ValueError(f"unknown routing capture mode: {capture_mode}")
     full_capture = capture_mode == "full"
@@ -211,9 +216,19 @@ async def serve(args, *, disposer: Disposer):
 
     server = uvicorn.Server(
         uvicorn.Config(
-            build_app(service), host=args.tinker_server_host, port=args.tinker_server_port, log_level="info"
+            build_app(service),
+            host=args.tinker_server_host,
+            port=args.tinker_server_port,
+            log_level="info",
+            access_log=False,
         )
     )
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        # Freeze startup modules/types out of cyclic GC and relax gen-2 thresholds so
+        # high-rate heartbeat/sample traffic does not trigger stop-the-world GC pauses.
+        gc.collect()
+        gc.freeze()
+        gc.set_threshold(50_000, 20, 20)
     logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever

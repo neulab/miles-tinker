@@ -184,6 +184,7 @@ def test_a_consumed_leaf_is_released_and_a_consumed_parent_follows_its_last_chil
         "full_capture_rows": 0,
         "verified_prefix_rows": 0,
         "full_prefix_mismatches": 0,
+        "weight_version": 0,
     }
 
 
@@ -291,3 +292,67 @@ def test_the_cut_ladder_doubles_below_the_stride_and_strides_above_it():
     assert _cut_lengths(512, 256) == [8, 16, 32, 64, 128, 256, 512]
     assert _cut_lengths(10, 4) == [4, 8, 10], "a stride under MIN_CUT keeps the plain stride ladder"
     assert _cut_lengths(5, 256) == [5], "shorter than MIN_CUT: only the exact cut"
+
+
+def test_weight_version_gates_prefix_reuse_while_keeping_old_entries_materializable():
+    cache, _ = _cache()
+    sys_prompt = list(range(12))
+    t1_prompt = sys_prompt + [100, 101]
+    t1_gen = [102, 103]
+    id_v0, d_v0, s0 = _record(cache, t1_prompt, t1_gen, seed=1)
+    assert s0 == 0
+    assert cache.weight_version == 0
+    assert cache.get(id_v0).weight_version == 0
+
+    # Within v0, a follow-up turn reuses the v0 parent incrementally
+    t2_prompt = t1_prompt + t1_gen + [200, 201]
+    found_v0 = cache.find_prefix_parent("t", t2_prompt)
+    assert found_v0 is not None and found_v0[0].routing_id == id_v0
+    cache.unpin(found_v0[0])
+
+    # Advance weight version (base weight push + KV flush)
+    assert cache.advance_weight_version() == 1
+    assert cache.stats()["weight_version"] == 1
+
+    # Post-push: neither a continuation nor a brand-new rollout with the same system prompt reuses v0
+    assert cache.find_prefix_parent("t", t2_prompt) is None
+    assert cache.find_prefix_parent("t", sys_prompt + [900, 901]) is None
+
+    # Recording a fresh v1 capture enables incremental reuse for subsequent v1 turns
+    id_v1, d_v1, s1 = _record(cache, t2_prompt, [202, 203], seed=2)
+    assert s1 == 0
+    assert cache.get(id_v1).weight_version == 1
+    t3_prompt = t2_prompt + [202, 203, 300]
+    id_v1_t3, d_v1_t3, s3 = _record(cache, t3_prompt, [301], seed=3)
+    assert s3 == cache.get(id_v1).num_rows
+
+    # Both the stale v0 trajectory and the new v1 trajectory materialize cleanly
+    np.testing.assert_array_equal(cache.materialize("t", None, t1_prompt + t1_gen), d_v0)
+    np.testing.assert_array_equal(
+        cache.materialize("t", None, t3_prompt + [301]), np.concatenate([d_v1, d_v1_t3])
+    )
+
+
+def test_in_flight_capture_recorded_with_starting_weight_version_does_not_seed_new_epoch():
+    cache, _ = _cache()
+    t1_prompt = list(range(10))
+    id_v0, d_v0, _ = _record(cache, t1_prompt, [10, 11], seed=1)
+
+    # Turn 2 begins under v0 and pins the v0 parent before a weight update fires
+    t2_prompt = t1_prompt + [10, 11, 20, 21]
+    started_version = cache.weight_version
+    found = cache.find_prefix_parent("t", t2_prompt, weight_version=started_version)
+    assert found is not None
+    parent, start_len = found
+
+    # Weight update completes while Turn 2 is in flight
+    cache.advance_weight_version()
+    delta = _rows(len(t2_prompt) + 2 - 1 - start_len, seed=2)
+    id_mid = cache.record("t", t2_prompt, [22, 23], delta, parent, start_len, weight_version=started_version)
+    assert cache.get(id_mid).weight_version == 0
+
+    # Turn 3 under v1 does NOT inherit the mid-flight entry -> forces a clean v1 full capture
+    t3_prompt = t2_prompt + [22, 23, 30]
+    assert cache.find_prefix_parent("t", t3_prompt) is None
+    # Yet the mid-flight trajectory itself remains materializable
+    np.testing.assert_array_equal(cache.materialize("t", None, t2_prompt + [22, 23]), np.concatenate([d_v0, delta]))

@@ -56,6 +56,9 @@ class TestRunRouter:
             timeout=None,
             health_check_interval=1.0,
             health_check_failure_threshold=2,
+            prefix_routing=True,
+            balance_abs_threshold=6,
+            balance_rel_threshold=1.2,
         )
         router_recorder = RouterRecorder()
         uvicorn_recorder = UvicornRunRecorder()

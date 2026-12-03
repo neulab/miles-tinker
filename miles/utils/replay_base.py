@@ -13,6 +13,12 @@ from miles.utils.timer import Timer
 logger = logging.getLogger(__name__)
 
 
+# Sentinel written by the gateway for real (non-padding) tokens without cached rollout routing.
+# Kept distinct from -1 (loss-masked sequence/CP/BSHD padding) so uncovered tokens route through
+# the live router while padding rows still stride across experts to avoid load imbalance.
+LIVE_ROUTER_SENTINEL = -2
+
+
 def _get_rank():
     return dist.get_rank() if dist.is_initialized() else 0
 
@@ -96,6 +102,8 @@ class BaseReplayManager:
     # True when a train-data dump keeps the rollout column replay consumed. Only R3 is
     # kept: indexer top-k takes about 0.5 MB per token on DeepSeek-V3.2.
     kept_in_train_dump = False
+    # True when LIVE_ROUTER_SENTINEL (-2) rows should fall back to old_topk_fn (the live router).
+    supports_live_router_fallback = False
 
     def __init__(self):
         self.replays: list[Replay] = []
@@ -267,6 +275,14 @@ class BaseReplayManager:
                 return result
             if manager.enable_check_replay_result:
                 manager.check_replay_result(old_topk_fn, scores, topk, top_indices, *args, **kwargs)
+            if manager.supports_live_router_fallback:
+                # Branchless so fullgraph torch.compile traces it without a graph break or host sync.
+                live_mask = (top_indices == LIVE_ROUTER_SENTINEL).all(dim=-1)
+                live_result = old_topk_fn(scores, topk, *args, **kwargs)
+                live_indices = live_result[1] if return_probs else live_result
+                top_indices = torch.where(
+                    live_mask.unsqueeze(-1), live_indices.to(top_indices.dtype), top_indices
+                )
             top_indices = manager.fill_replay_padding(top_indices, scores.shape[1])
             return (scores.gather(1, top_indices), top_indices) if return_probs else top_indices
 
@@ -339,8 +355,8 @@ class BaseReplayManager:
 
         orig_flat = orig_top_indices.view(-1, orig_top_indices.shape[-1])  # [n_tokens, topk]
         replay_flat = top_indices.view(-1, top_indices.shape[-1])
-        valid_orig = orig_flat != -1
-        valid_replay = replay_flat != -1
+        valid_orig = orig_flat >= 0
+        valid_replay = replay_flat >= 0
 
         # token-wise set overlap via a membership mask, avoiding the O(n*topk^2)
         # all-pairs tensor; -1 padding is routed to a sentinel column
@@ -394,6 +410,7 @@ class RoutingReplayManager(BaseReplayManager):
     enable_check_replay_result = False
     replay_check_max_mismatch_fraction = 1e-2
     kept_in_train_dump = True
+    supports_live_router_fallback = True
 
 
 class IndexerReplayManager(BaseReplayManager):

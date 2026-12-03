@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 import json
 import logging
 import sys
@@ -11,11 +12,147 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
 
+try:
+    import orjson as _fast_json
+except ImportError:
+    _fast_json = None
+
 from miles.router.config import MilesRouterConfig
 from miles.utils.logging_utils import configure_logger_raw
 from miles.utils.workers.argv_utils import parse_config_argv
 
 logger = logging.getLogger(__name__)
+
+_PREFIX_BLOCK_SIZE = 128
+_PREFIX_TEXT_BLOCK_CHARS = 512
+_PREFIX_RECORD_STRIDE = 8
+_PREFIX_MAX_ENTRIES = 200_000
+_PREFIX_MAX_WORKERS_PER_BLOCK = 64
+
+
+def compute_prefix_hashes(
+    body: bytes,
+    *,
+    block_size: int = _PREFIX_BLOCK_SIZE,
+    text_block_chars: int = _PREFIX_TEXT_BLOCK_CHARS,
+) -> list[int] | None:
+    """Compute cumulative block hashes for the prompt in a /generate JSON body."""
+    try:
+        payload = _fast_json.loads(body) if _fast_json is not None else json.loads(body)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    input_ids = payload.get("input_ids")
+    if isinstance(input_ids, list) and input_ids and isinstance(input_ids[0], int):
+        n = len(input_ids)
+        if n < block_size:
+            return [hash(("ids_short", tuple(input_ids)))]
+        hashes: list[int] = []
+        h = 0
+        limit = (n // block_size) * block_size
+        for start in range(0, limit, block_size):
+            h = hash((h, tuple(input_ids[start : start + block_size])))
+            hashes.append(h)
+        return hashes
+
+    text = payload.get("text")
+    if isinstance(text, str) and text:
+        n = len(text)
+        if n < text_block_chars:
+            return [hash(("text_short", text))]
+        hashes = []
+        h = 0
+        limit = (n // text_block_chars) * text_block_chars
+        for start in range(0, limit, text_block_chars):
+            h = hash((h, text[start : start + text_block_chars]))
+            hashes.append(h)
+        return hashes
+
+    return None
+
+
+class _PrefixAffinityCache:
+    """Bounded LRU map from cumulative prompt-block hash -> MRU worker URLs."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _PREFIX_MAX_ENTRIES,
+        max_workers_per_block: int = _PREFIX_MAX_WORKERS_PER_BLOCK,
+        record_stride: int = _PREFIX_RECORD_STRIDE,
+    ) -> None:
+        self.max_entries = max_entries
+        self.max_workers_per_block = max_workers_per_block
+        self.record_stride = record_stride
+        self._entries: OrderedDict[int, OrderedDict[str, None]] = OrderedDict()
+
+    def match_worker(
+        self,
+        hashes: list[int],
+        worker_loads: dict[str, int],
+        dead_workers: set[str],
+        *,
+        min_load: int,
+        abs_threshold: int,
+        rel_threshold: float,
+    ) -> str | None:
+        """Return the least-loaded eligible worker matching the deepest cached prefix block."""
+        rel_limit = min_load * rel_threshold
+        for h in reversed(hashes):
+            workers = self._entries.get(h)
+            if workers is None:
+                continue
+            best_worker: str | None = None
+            best_load: int | None = None
+            for w in workers:
+                load = worker_loads.get(w)
+                if load is None or w in dead_workers:
+                    continue
+                if (load - min_load) > abs_threshold and load > rel_limit:
+                    continue
+                if best_load is None or load < best_load:
+                    best_worker = w
+                    best_load = load
+            if best_worker is not None:
+                self._entries.move_to_end(h)
+                return best_worker
+        return None
+
+    def record(self, hashes: list[int], worker_url: str) -> None:
+        """Index block 0, strided checkpoints, and the endpoint block for worker_url."""
+        last_idx = len(hashes) - 1
+        stride = self.record_stride
+        indices = list(range(0, last_idx, stride))
+        indices.append(last_idx)
+        for idx in indices:
+            h = hashes[idx]
+            workers = self._entries.get(h)
+            if workers is None:
+                workers = OrderedDict()
+                self._entries[h] = workers
+            else:
+                self._entries.move_to_end(h)
+            workers[worker_url] = None
+            workers.move_to_end(worker_url)
+            if len(workers) > self.max_workers_per_block:
+                workers.popitem(last=False)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+
+    def remove_worker(self, worker_url: str) -> None:
+        empty_keys: list[int] = []
+        for h, workers in self._entries.items():
+            if worker_url in workers:
+                workers.pop(worker_url, None)
+                if not workers:
+                    empty_keys.append(h)
+        for h in empty_keys:
+            self._entries.pop(h, None)
+
+    def clear(self) -> None:
+        self._entries.clear()
 
 
 def run_router(config: MilesRouterConfig):
@@ -31,7 +168,7 @@ def run_router(config: MilesRouterConfig):
     miles_router = MilesRouter(config, verbose=False)
 
     # Start the server
-    uvicorn.run(miles_router.app, host=config.host, port=config.port, log_level="info")
+    uvicorn.run(miles_router.app, host=config.host, port=config.port, log_level="warning", access_log=False)
 
 
 class MilesRouter:
@@ -49,9 +186,14 @@ class MilesRouter:
         self.worker_failure_counts: dict[str, int] = {}
         # Quarantined workers excluded from routing pool
         self.dead_workers: set[str] = set()
+        # Prompt prefix -> worker URLs for KV-cache-aware routing
+        self._prefix_cache = _PrefixAffinityCache()
 
         self.client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=config.max_connections),
+            limits=httpx.Limits(
+                max_connections=config.max_connections,
+                max_keepalive_connections=config.max_connections,
+            ),
             timeout=httpx.Timeout(config.timeout),
         )
 
@@ -141,15 +283,27 @@ class MilesRouter:
         headers: dict | None = None,
     ) -> dict:
         """Core proxy logic. Returns dict with request_body, response_body, status_code, headers."""
-        worker_url = self._use_url()
-        url = f"{worker_url}/{path}"
-
         if body is None:
             body = await request.body()
         if headers is None:
             headers = dict(request.headers)
         if body is not None:
             headers = {k: v for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding")}
+
+        normalized_path = path.rstrip("/")
+        prefix_hashes: list[int] | None = None
+        if (
+            self.config.prefix_routing
+            and request.method == "POST"
+            and body
+            and normalized_path.endswith("generate")
+        ):
+            prefix_hashes = compute_prefix_hashes(body)
+        elif normalized_path.endswith("flush_cache"):
+            self._prefix_cache.clear()
+
+        worker_url = self._use_url(prefix_hashes)
+        url = f"{worker_url}/{path}"
 
         try:
             response = await self.client.request(request.method, url, content=body, headers=headers)
@@ -164,21 +318,20 @@ class MilesRouter:
             self._finish_url(worker_url)
 
     def build_proxy_response(self, result: dict) -> Response:
-        """Build HTTP response from proxy result."""
+        """Build HTTP response from proxy result without re-parsing/re-serializing JSON payloads."""
         content = result["response_body"]
         status_code = result["status_code"]
-        headers = result["headers"]
-        headers = {
-            k: v
-            for k, v in headers.items()
-            if k.lower() not in ("content-length", "transfer-encoding", "server", "date")
-        }
-        content_type = headers.get("content-type", "")
-        try:
-            data = json.loads(content)
-            return JSONResponse(content=data, status_code=status_code, headers=headers)
-        except Exception:
-            return Response(content=content, status_code=status_code, headers=headers, media_type=content_type)
+        media_type: str | None = None
+        cleaned_headers: dict[str, str] = {}
+        for k, v in result["headers"].items():
+            kl = k.lower()
+            if kl in ("content-length", "transfer-encoding", "server", "date"):
+                continue
+            if kl == "content-type":
+                media_type = v
+                continue
+            cleaned_headers[k] = v
+        return Response(content=content, status_code=status_code, headers=cleaned_headers, media_type=media_type)
 
     async def add_worker(self, request: Request):
         """Add a new worker to the router.
@@ -242,6 +395,7 @@ class MilesRouter:
         self.worker_request_counts.pop(worker_url, None)
         self.worker_failure_counts.pop(worker_url, None)
         self.dead_workers.discard(worker_url)
+        self._prefix_cache.remove_worker(worker_url)
         logger.info(f"[miles-router] Removed worker: {worker_url}")
 
     async def _parse_worker_url(self, request: Request) -> str | None:
@@ -256,21 +410,32 @@ class MilesRouter:
         """List all registered workers"""
         return {"urls": list(self.worker_request_counts.keys())}
 
-    def _use_url(self):
-        """Select worker URL with minimal active requests."""
-
+    def _use_url(self, prefix_hashes: list[int] | None = None) -> str:
+        """Select a healthy worker URL, preferring longest KV-prefix affinity within load-balance bounds."""
         if not self.dead_workers:
-            # Healthy path: select from all workers
-            url = min(self.worker_request_counts, key=self.worker_request_counts.get)
+            candidates = self.worker_request_counts
         else:
-            # Degraded path: select from workers not in dead_workers
-            valid_workers = (w for w in self.worker_request_counts if w not in self.dead_workers)
-            try:
-                url = min(valid_workers, key=self.worker_request_counts.get)
-            except ValueError:
-                raise RuntimeError("No healthy workers available in the pool") from None
+            candidates = {w: c for w, c in self.worker_request_counts.items() if w not in self.dead_workers}
+        if not candidates:
+            raise RuntimeError("No healthy workers available in the pool")
+
+        min_url, min_load = min(candidates.items(), key=lambda item: item[1])
+        url: str | None = None
+        if prefix_hashes and self.config.prefix_routing and len(candidates) > 1:
+            url = self._prefix_cache.match_worker(
+                prefix_hashes,
+                self.worker_request_counts,
+                self.dead_workers,
+                min_load=min_load,
+                abs_threshold=self.config.balance_abs_threshold,
+                rel_threshold=self.config.balance_rel_threshold,
+            )
+        if url is None:
+            url = min_url
 
         self.worker_request_counts[url] += 1
+        if prefix_hashes and self.config.prefix_routing:
+            self._prefix_cache.record(prefix_hashes, url)
         return url
 
     def _finish_url(self, url: str) -> None:

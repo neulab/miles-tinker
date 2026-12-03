@@ -39,9 +39,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     checkpoint_root: str | None = None
 
     # Disaggregated topology: actor_num_nodes train (TorchTitan FSDP + EP),
-    # remaining nodes serve TP1 SGLang engines.
+    # remaining nodes serve SGLang engines (TP=EP=rollout_num_gpus_per_engine by default).
     # For 4x 8-GPU AMD MI355X (288 GB) nodes running long-horizon agentic RL
-    # (e.g. mixed-v4 128K), 3 rollout nodes (24x TP1) : 1 train node (8x FSDP+EP8)
+    # (e.g. mixed-v4 128K), 3 rollout nodes (6x TP4+EP4) : 1 train node (8x FSDP+EP8)
     # is recommended; set actor_num_nodes=2, rollout_num_gpus=16 for 2:2.
     hardware: str = "cuda"  # "cuda" or "rocm" (AMD MI300X/MI355X)
     num_gpus_per_node: int = 8
@@ -49,6 +49,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     actor_num_gpus_per_node: int = 8
     rollout_num_gpus: int = 8
     rollout_num_gpus_per_engine: int = 1
+    sglang_ep_size: int | None = None
 
     # TorchTitan parallelism and training knobs (128K context by default; SGLang
     # adds a 6-token margin so 131066 -> 131072, matching Muse-Glimmer-30B).
@@ -61,9 +62,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
     max_tokens_per_gpu: int = 131067
     max_tokens_per_datum: int | None = None
     unit_token_budget: int | None = None
+    balance_data: bool = True
     row_norm_projection: bool = True
+    titan_fsdp_gather_once: bool = False
     fused_lm_head: bool = True
-    fused_lm_head_chunk_size: int = 1024
+    fused_lm_head_chunk_size: int = 4096
     optimizer: str = "adam"
     lr: float = 1e-6
 
@@ -80,6 +83,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     sglang_mem_fraction_static: float | None = None
     sglang_attention_backend: str | None = None
     sglang_moe_runner_backend: str | None = None
+    sglang_bf16_gemm_backend: str | None = None
     sglang_disable_custom_all_reduce: bool | None = None
     sglang_page_size: int = 128
     sglang_chunked_prefill_size: int = 16384
@@ -88,18 +92,41 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # rollouts from piling up onto a single engine (sglang_router defaults to 64 / 1.5).
     router_balance_abs_threshold: int = 6
     router_balance_rel_threshold: float = 1.2
+    # Inference router: "miles" (transparent proxy with prefix-aware routing) or "sglang".
+    # None auto-selects "miles" when R3 or rollout top-K capture is enabled, because
+    # sglang_router <= 0.3.2 strips custom /generate fields such as return_routed_experts,
+    # routed_experts_start_len, and return_flat_raw_output_top_logprobs.
+    router: str | None = None
 
     tinker_port: int = 10613
+    max_concurrent_samples: int | None = None
     extra_args: str = ""
     extra_env_vars: str = ""
 
     def __post_init__(self):
         assert self.mode == "full", f"Inkling-2-Mini gateway currently supports --mode full only, got {self.mode!r}"
         assert self.hardware in ("cuda", "rocm"), f"--hardware must be 'cuda' or 'rocm', got {self.hardware!r}"
+        if self.router is None:
+            self.router = "miles" if (self.r3 or self.rollout_top_logprobs_num > 0) else "sglang"
+        assert self.router in ("sglang", "miles"), f"--router must be 'sglang' or 'miles', got {self.router!r}"
+        assert self.rollout_num_gpus_per_engine >= 1 and self.rollout_num_gpus % self.rollout_num_gpus_per_engine == 0, (
+            f"--rollout-num-gpus ({self.rollout_num_gpus}) must be divisible by "
+            f"--rollout-num-gpus-per-engine ({self.rollout_num_gpus_per_engine})"
+        )
+        if self.sglang_ep_size is None:
+            self.sglang_ep_size = self.rollout_num_gpus_per_engine
+        assert self.sglang_ep_size >= 1 and self.rollout_num_gpus_per_engine % self.sglang_ep_size == 0, (
+            f"--sglang-ep-size ({self.sglang_ep_size}) must divide "
+            f"--rollout-num-gpus-per-engine ({self.rollout_num_gpus_per_engine})"
+        )
         if self.sglang_attention_backend is None:
             self.sglang_attention_backend = "triton" if self.hardware == "rocm" else "fa4"
         if self.sglang_moe_runner_backend is None and self.hardware == "rocm":
             self.sglang_moe_runner_backend = "triton"
+        if self.sglang_bf16_gemm_backend is None:
+            # On ROCm/MI355X, let SGLang pick tuned aiter/hipBLASLt BF16 GEMMs ("auto");
+            # on CUDA, keep explicit "torch" matching SGLang's verified cookbook.
+            self.sglang_bf16_gemm_backend = "auto" if self.hardware == "rocm" else "torch"
         if self.sglang_disable_custom_all_reduce is None:
             self.sglang_disable_custom_all_reduce = self.hardware == "rocm"
         if self.sglang_mem_fraction_static is None:
@@ -113,6 +140,8 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.unit_token_budget is None:
             train_gpus = self.actor_num_nodes * self.actor_num_gpus_per_node
             self.unit_token_budget = max(self.max_tokens_per_datum * 10, self.max_tokens_per_gpu * train_gpus)
+        if self.max_concurrent_samples is None:
+            self.max_concurrent_samples = max(512, self.rollout_num_gpus * 32)
 
 
 @app.command()
@@ -135,9 +164,10 @@ def serve(args: ScriptArgs):
     """Serve the Inkling-2-Mini Tinker gateway."""
     print(
         f"[run] inkling2-mini tinker gateway (torchtitan full-FT): "
-        f"{args.actor_num_nodes}x{args.actor_num_gpus_per_node} train + {args.rollout_num_gpus} rollout GPUs, "
+        f"{args.actor_num_nodes}x{args.actor_num_gpus_per_node} train + {args.rollout_num_gpus} rollout GPUs "
+        f"({args.rollout_num_gpus // args.rollout_num_gpus_per_engine}x TP{args.rollout_num_gpus_per_engine}+EP{args.sglang_ep_size}), "
         f"ctx={args.context_len}, fused_lm_head={args.fused_lm_head}, topk={args.rollout_top_logprobs_num}, "
-        f"r3={args.r3}, port={args.tinker_port}, checkpoints={args.checkpoint_root}"
+        f"r3={args.r3}, router={args.router}, port={args.tinker_port}, checkpoints={args.checkpoint_root}"
     )
 
     # SGLang refuses the final 6 positions of its context to prompts (131066 + 6 = 131072),
@@ -155,8 +185,10 @@ def serve(args: ScriptArgs):
         f"--dp-replicate-size {args.dp_replicate_size} "
         "--use-dynamic-batch-size "
         f"--max-tokens-per-gpu {args.max_tokens_per_gpu} "
+        f"{'--balance-data ' if args.balance_data else ''}"
         "--tinker-train-mode full "
         f"{'--titan-row-norm-projection ' if args.row_norm_projection else ''}"
+        f"{'--titan-fsdp-gather-once ' if args.titan_fsdp_gather_once else ''}"
     )
 
     head_args = (
@@ -173,6 +205,7 @@ def serve(args: ScriptArgs):
         f"--tinker-base-model {args.model_name} "
         f"--tinker-max-tokens-per-datum {args.max_tokens_per_datum} "
         f"--tinker-unit-token-budget {args.unit_token_budget} "
+        f"--tinker-max-concurrent-samples {args.max_concurrent_samples} "
     )
 
     topk_args = (
@@ -187,15 +220,17 @@ def serve(args: ScriptArgs):
 
     sglang_args = (
         f"--rollout-num-gpus-per-engine {args.rollout_num_gpus_per_engine} "
+        f"{f'--sglang-ep-size {args.sglang_ep_size} ' if args.sglang_ep_size and args.sglang_ep_size > 1 else ''}"
         f"--sglang-mem-fraction-static {args.sglang_mem_fraction_static} "
         f"--sglang-context-length {sglang_ctx} "
         f"--sglang-attention-backend {args.sglang_attention_backend} "
         f"{f'--sglang-moe-runner-backend {args.sglang_moe_runner_backend} ' if args.sglang_moe_runner_backend else ''}"
         f"{'--sglang-disable-custom-all-reduce ' if args.sglang_disable_custom_all_reduce else ''}"
         f"--sglang-page-size {args.sglang_page_size} "
-        "--sglang-bf16-gemm-backend torch "
+        f"{f'--sglang-bf16-gemm-backend {args.sglang_bf16_gemm_backend} ' if args.sglang_bf16_gemm_backend and args.sglang_bf16_gemm_backend != 'auto' else ''}"
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
+        f"--router {args.router} "
         f"--router-balance-abs-threshold {args.router_balance_abs_threshold} "
         f"--router-balance-rel-threshold {args.router_balance_rel_threshold} "
         "--sglang-decode-log-interval 1000 "
@@ -219,7 +254,14 @@ def serve(args: ScriptArgs):
     )
 
     env_vars = {"SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND": "python"}
-    for key in ("MILES_RAY_HEAD_FIRST", "MILES_INFERENCE_PYTHON"):
+    for key in (
+        "MILES_RAY_HEAD_FIRST",
+        "MILES_INFERENCE_PYTHON",
+        "MILES_TORCH_MEMORY_FRACTION",
+        "PYTORCH_HIP_ALLOC_CONF",
+        "SGLANG_USE_AITER",
+        "ROCM_QUICK_REDUCE_QUANTIZATION",
+    ):
         if key in os.environ:
             env_vars[key] = os.environ[key]
     for pair in args.extra_env_vars.split():

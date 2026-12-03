@@ -36,8 +36,7 @@ import hashlib
 import secrets
 import threading
 import time
-from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -50,14 +49,16 @@ DEFAULT_PREFIX_STRIDE = 256
 MIN_CUT = 8
 PREFIX_CANDIDATES = 8
 ROUTING_ID_BITS = 53  # a JSON-safe integer for the SDK's JS-compatible clients
-UNCOVERED = -1  # trainer: rows entirely -1 route through the live router
+# Trainer sentinel for real tokens without cached routing (matches replay_base.LIVE_ROUTER_SENTINEL).
+# Kept distinct from -1 (loss-masked padding) so uncovered datums route through the live router.
+UNCOVERED = -2
 
 
 class RoutingCaptureError(ValueError):
     """The engine's routing payload does not fit the request (shape or expert range)."""
 
 
-@dataclass
+@dataclass(slots=True)
 class RoutingEntry:
     routing_id: int
     tenant: str
@@ -67,10 +68,11 @@ class RoutingEntry:
     parent_rows: int
     created_at: float
     last_used_at: float
+    weight_version: int = 0
     child_count: int = 0
     pending_count: int = 0
     consumed: bool = False
-    cut_keys: list[tuple] = field(default_factory=list)
+    cut_keys: tuple[tuple[str, int, bytes], ...] = ()
 
     @property
     def num_rows(self) -> int:
@@ -106,7 +108,8 @@ class RoutingCache:
         self._clock = clock
         self._lock = threading.RLock()  # record/lookup run on the loop, materialize in an executor
         self._entries: dict[int, RoutingEntry] = {}
-        self._by_prefix: dict[tuple, deque] = {}
+        # Tuples of ints (not deques) so CPython's cyclic GC untracks them and gen-2 GC stays O(1) ms.
+        self._by_prefix: dict[tuple[str, int, bytes], tuple[int, ...]] = {}
         self._bytes = 0
         self._evictions = 0
         self._releases = 0
@@ -116,24 +119,45 @@ class RoutingCache:
         self._full_capture_rows = 0
         self._verified_prefix_rows = 0
         self._full_prefix_mismatches = 0
+        self._weight_version = 0
         # unique per process and across restarts (a stale handle never resolves to a fresh entry)
         self._next_id = (secrets.randbits(ROUTING_ID_BITS - 9) << 8) + 1
+
+    @property
+    def weight_version(self) -> int:
+        with self._lock:
+            return self._weight_version
+
+    def advance_weight_version(self) -> int:
+        """Advance the active weight epoch so post-update samples never inherit pre-update prefix parents.
+
+        Existing entries remain materializable for in-flight/completed trajectories from earlier weights.
+        """
+        with self._lock:
+            self._weight_version += 1
+            return self._weight_version
 
     # -------- lookup --------
 
     def find_prefix_parent(
-        self, tenant: str, prompt_tokens, *, count_hit: bool = True
+        self, tenant: str, prompt_tokens, *, count_hit: bool = True, weight_version: int | None = None
     ) -> tuple[RoutingEntry, int] | None:
         """The cached sequence sharing the longest prefix with ``prompt_tokens``
-        and the number of its rows the new request may reuse (P). Pins the
-        parent until record()/unpin()."""
+        under ``weight_version`` (defaults to the current active version) and the
+        number of its rows the new request may reuse (P). Pins the parent until
+        record()/unpin()."""
         prompt = _as_tokens(prompt_tokens)
         if prompt.size == 0:
             return None
         cuts = _prefix_digests(prompt, self.prefix_stride)
         with self._lock:
+            target_version = self._weight_version if weight_version is None else int(weight_version)
             for cut_len, digest in reversed(cuts):
-                candidates = self._live_candidates((tenant, cut_len, digest))
+                candidates = [
+                    entry
+                    for entry in self._live_candidates((tenant, cut_len, digest))
+                    if entry.weight_version == target_version
+                ]
                 if not candidates:
                     continue
                 # longest common prefix wins; among equals the shortest entry (shallowest chain, so
@@ -163,7 +187,14 @@ class RoutingCache:
 
     # -------- record --------
 
-    def record_full(self, tenant: str, prompt_tokens, generated_tokens, full_rows: np.ndarray) -> int:
+    def record_full(
+        self,
+        tenant: str,
+        prompt_tokens,
+        generated_tokens,
+        full_rows: np.ndarray,
+        weight_version: int | None = None,
+    ) -> int:
         """Store a complete capture, sharing only expert rows verified equal.
 
         Token equality selects a candidate; it never establishes routing equality.
@@ -172,7 +203,8 @@ class RoutingCache:
         rows = self._validated_rows(
             full_rows, expected_rows=len(prompt_tokens) + len(generated_tokens) - 1, parent=None
         )
-        found = self.find_prefix_parent(tenant, prompt_tokens, count_hit=False)
+        ver = self.weight_version if weight_version is None else int(weight_version)
+        found = self.find_prefix_parent(tenant, prompt_tokens, count_hit=False, weight_version=ver)
         parent, prefix_rows = found if found is not None else (None, 0)
         recorded = False
         mismatch = False
@@ -182,7 +214,9 @@ class RoutingCache:
                 self.unpin(parent)
                 parent, prefix_rows = None, 0
             stored_rows = np.array(rows[prefix_rows:], dtype=np.uint8, copy=True)
-            routing_id = self.record(tenant, prompt_tokens, generated_tokens, stored_rows, parent, prefix_rows)
+            routing_id = self.record(
+                tenant, prompt_tokens, generated_tokens, stored_rows, parent, prefix_rows, weight_version=ver
+            )
             recorded = True
             with self._lock:
                 self._full_captures += 1
@@ -217,6 +251,7 @@ class RoutingCache:
         delta_rows: np.ndarray,
         parent: RoutingEntry | None = None,
         parent_rows: int = 0,
+        weight_version: int | None = None,
     ) -> int:
         """Store one sampled sequence's routing; returns its routing_id.
         ``delta_rows`` covers rows [parent_rows, S-1); int32 or uint8."""
@@ -225,6 +260,7 @@ class RoutingCache:
         rows = self._validated_rows(delta_rows, expected_rows=int(tokens.size) - 1 - parent_rows, parent=parent)
         now = self._clock()
         with self._lock:
+            entry_version = self._weight_version if weight_version is None else int(weight_version)
             routing_id = self._mint_id()
             entry = RoutingEntry(
                 routing_id=routing_id,
@@ -235,6 +271,7 @@ class RoutingCache:
                 parent_rows=parent_rows,
                 created_at=now,
                 last_used_at=now,
+                weight_version=entry_version,
             )
             if parent is not None:
                 parent.child_count += 1
@@ -295,6 +332,7 @@ class RoutingCache:
                 "full_capture_rows": self._full_capture_rows,
                 "verified_prefix_rows": self._verified_prefix_rows,
                 "full_prefix_mismatches": self._full_prefix_mismatches,
+                "weight_version": self._weight_version,
             }
 
     def get(self, routing_id: int) -> RoutingEntry | None:
@@ -336,22 +374,16 @@ class RoutingCache:
         return np.ascontiguousarray(rows)
 
     def _index(self, entry: RoutingEntry) -> None:
+        cut_keys = []
         for cut_len, digest in _prefix_digests(entry.tokens, self.prefix_stride):
             key = (entry.tenant, cut_len, digest)
-            self._by_prefix.setdefault(key, deque(maxlen=PREFIX_CANDIDATES)).appendleft(entry.routing_id)
-            entry.cut_keys.append(key)
+            _push_prefix_candidate(self._by_prefix, key, entry.routing_id)
+            cut_keys.append(key)
+        entry.cut_keys = tuple(cut_keys)
 
     def _unindex(self, entry: RoutingEntry) -> None:
         for key in entry.cut_keys:
-            candidates = self._by_prefix.get(key)
-            if candidates is None:
-                continue
-            try:
-                candidates.remove(entry.routing_id)
-            except ValueError:
-                pass  # pushed out by newer entries already
-            if not candidates:
-                del self._by_prefix[key]
+            _remove_prefix_candidate(self._by_prefix, key, entry.routing_id)
 
     def _live_candidates(self, key: tuple) -> list[RoutingEntry]:
         ids = self._by_prefix.get(key)
@@ -462,20 +494,73 @@ def _cut_lengths(size: int, stride: int) -> list[int]:
     return cut_lens
 
 
-def _prefix_digests(tokens: np.ndarray, stride: int) -> list[tuple[int, bytes]]:
+def _push_prefix_candidate(
+    by_prefix: dict[tuple[str, int, bytes], tuple[int, ...]],
+    key: tuple[str, int, bytes],
+    entry_id: int,
+    max_candidates: int = PREFIX_CANDIDATES,
+) -> None:
+    """Prepend ``entry_id`` to a bounded tuple of ints (untracked by CPython's cyclic GC)."""
+    prev = by_prefix.get(key)
+    if prev is None:
+        by_prefix[key] = (entry_id,)
+    elif len(prev) < max_candidates:
+        by_prefix[key] = (entry_id, *prev)
+    else:
+        by_prefix[key] = (entry_id, *prev[: max_candidates - 1])
+
+
+def _remove_prefix_candidate(
+    by_prefix: dict[tuple[str, int, bytes], tuple[int, ...]],
+    key: tuple[str, int, bytes],
+    entry_id: int,
+) -> None:
+    """Remove the first occurrence of ``entry_id`` from ``by_prefix[key]``, deleting empty keys."""
+    prev = by_prefix.get(key)
+    if prev is None:
+        return
+    try:
+        idx = prev.index(entry_id)
+    except ValueError:
+        return
+    if len(prev) == 1:
+        del by_prefix[key]
+    else:
+        by_prefix[key] = prev[:idx] + prev[idx + 1 :]
+
+
+def _prefix_digests(tokens: np.ndarray, stride: int, *, min_cut_anchor: int = 0) -> list[tuple[int, bytes]]:
     """(cut_len, digest) for the cut lengths of ``_cut_lengths``, ascending,
-    from one incremental blake2b pass over the int32 bytes."""
+    from one incremental blake2b pass over the int32 bytes.
+
+    When ``min_cut_anchor > 0`` (a parent entry already indexes everything up to
+    ``min_cut_anchor``), only emit the largest cut ``<= min_cut_anchor`` (to bridge
+    sub-stride continuations) plus every cut ``> min_cut_anchor``.
+    """
     size = int(tokens.size)
     if size == 0:
         return []
+    cut_lens = _cut_lengths(size, stride)
+    emit_from = 0
+    if min_cut_anchor > 0:
+        # Keep the largest cut <= min_cut_anchor so continuations between it and the next cut still match.
+        last_le = -1
+        for i, cut_len in enumerate(cut_lens):
+            if cut_len <= min_cut_anchor:
+                last_le = i
+            else:
+                break
+        if last_le > 0:
+            emit_from = last_le
     raw = tokens.astype("<i4", copy=False).tobytes()
     hasher = hashlib.blake2b(digest_size=16)
     digests = []
     fed = 0
-    for cut_len in _cut_lengths(size, stride):
+    for i, cut_len in enumerate(cut_lens):
         hasher.update(raw[fed * 4 : cut_len * 4])
         fed = cut_len
-        digests.append((cut_len, hasher.copy().digest()))
+        if i >= emit_from:
+            digests.append((cut_len, hasher.copy().digest()))
     return digests
 
 

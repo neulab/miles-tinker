@@ -357,7 +357,7 @@ class MilesBackend:
             def routing_fn(datum: dict) -> np.ndarray:
                 num_rows = len(datum["tokens"]) - 1
                 if datum.get("padding"):
-                    return np.full((num_rows, *shape), UNCOVERED, dtype=np.int32)
+                    return np.full((num_rows, *shape), -1, dtype=np.int32)
                 rows = routing.materialize(datum.get("tenant", ""), None, datum["tokens"])
                 covered.append(rows is not None)
                 if rows is None:
@@ -440,6 +440,7 @@ class MilesBackend:
                     "routing_full_capture_rows": stats["full_capture_rows"],
                     "routing_verified_prefix_rows": stats["verified_prefix_rows"],
                     "routing_full_prefix_mismatches": stats["full_prefix_mismatches"],
+                    "routing_weight_version": stats["weight_version"],
                 }
             )
         if self.topk_cache is not None:
@@ -548,6 +549,9 @@ class MilesBackend:
         except BaseException:
             await self.inference_controller.abort_update_weights()
             raise
+        if self.routing is not None:
+            new_version = self.routing.advance_weight_version()
+            logger.info("tinker R3: advanced routing weight_version to %d after base weight push", new_version)
         await self.inference_controller.end_update_weights(
             snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes,
             failed_cell_ids=output.failed_cell_ids,
@@ -602,10 +606,11 @@ class MilesBackend:
         tenant = payload.get("tenant", "")
         prompt_tokens = payload["prompt_tokens"]
         request["return_routed_experts"] = True
-        capture = _RoutingCapture(tenant=tenant, prompt_tokens=prompt_tokens)
+        weight_version = self.routing.weight_version
+        capture = _RoutingCapture(tenant=tenant, prompt_tokens=prompt_tokens, weight_version=weight_version)
         if self.full_routing_capture:
             return capture
-        found = self.routing.find_prefix_parent(tenant, prompt_tokens)
+        found = self.routing.find_prefix_parent(tenant, prompt_tokens, weight_version=weight_version)
         if found is not None:
             capture.parent, capture.start_len = found
             capture.pins = 1
@@ -617,7 +622,8 @@ class MilesBackend:
                 self._prefix_hit_logs_left -= 1
                 logger.info(
                     f"tinker R3: prefix parent hit routing_id={capture.parent.routing_id} "
-                    f"routed_experts_start_len={capture.start_len} prompt_len={len(prompt_tokens)}"
+                    f"routed_experts_start_len={capture.start_len} prompt_len={len(prompt_tokens)} "
+                    f"weight_version={weight_version}"
                 )
         return capture
 
@@ -657,6 +663,7 @@ class MilesBackend:
                         capture.prompt_tokens,
                         sequence["tokens"],
                         delta_rows,
+                        capture.weight_version,
                     )
                 else:
                     routing.record(
@@ -666,6 +673,7 @@ class MilesBackend:
                         delta_rows,
                         capture.parent,
                         capture.start_len,
+                        weight_version=capture.weight_version,
                     )
             except RoutingCaptureError as error:
                 return f"routing capture rejected: {error}"
@@ -697,7 +705,15 @@ class MilesBackend:
 
         for sequence, (gen_ids, gen_logps) in zip(sequences, decoded, strict=True):
             try:
-                topk_cache.record(tenant, prompt_tokens, sequence["tokens"], gen_ids, gen_logps)
+                await loop.run_in_executor(
+                    self._cache_executor,
+                    topk_cache.record,
+                    tenant,
+                    prompt_tokens,
+                    sequence["tokens"],
+                    gen_ids,
+                    gen_logps,
+                )
             except TopkCaptureError as error:
                 return f"top-K capture rejected: {error}"
         return None
@@ -758,6 +774,7 @@ class _RoutingCapture:
     parent: RoutingEntry | None = None
     start_len: int = 0
     pins: int = 0
+    weight_version: int = 0
 
     def release(self, routing: RoutingCache) -> None:
         if self.parent is not None:

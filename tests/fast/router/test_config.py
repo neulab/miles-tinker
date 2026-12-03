@@ -52,6 +52,22 @@ class TestComputeMilesRouterConfig:
         )
         assert config.health_check_failure_threshold == 7
 
+    def test_prefix_routing_and_balance_thresholds_are_forwarded(self):
+        """Router balance thresholds and policy-derived prefix routing map from args into MilesRouterConfig."""
+        config = compute_miles_router_config(
+            _make_args(
+                router_args={"policy": "round_robin", "balance_abs_threshold": 6, "balance_rel_threshold": 1.2},
+            ),
+            host="10.0.0.1",
+            port=1234,
+        )
+        assert config.prefix_routing is False
+        assert config.balance_abs_threshold == 6
+        assert config.balance_rel_threshold == 1.2
+
+        default_config = compute_miles_router_config(_make_args(), host="10.0.0.1", port=1234)
+        assert default_config.prefix_routing is True
+
 
 _COMPLETE_CONFIG_KWARGS = dict(
     host="127.0.0.1",
@@ -60,6 +76,9 @@ _COMPLETE_CONFIG_KWARGS = dict(
     timeout=5.0,
     health_check_interval=1.0,
     health_check_failure_threshold=3,
+    prefix_routing=True,
+    balance_abs_threshold=6,
+    balance_rel_threshold=1.2,
 )
 
 

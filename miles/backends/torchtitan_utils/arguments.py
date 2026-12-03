@@ -79,6 +79,15 @@ def validate_torchtitan_args(args) -> None:
         )
     if args.titan_fsdp_gather_once and args.pipeline_model_parallel_size > 1:
         raise ValueError("--titan-fsdp-gather-once does not apply to the pipeline schedule; drop it under PP")
+    if (
+        args.titan_fsdp_gather_once
+        and args.titan_model_name == "inkling2"
+        and getattr(args, "titan_model_flavor", None) == "looped"
+    ):
+        raise ValueError(
+            "--titan-fsdp-gather-once is incompatible with looped Inkling2 (FSDP2 reshard_after_forward='never' + "
+            "deferred gradient reduction corrupts unsharded weights across repeated core passes during recompute)"
+        )
     # with gradient sync off until the last microbatch, FSDP accumulates the unsharded gradients in the reduce dtype
     if args.titan_fsdp_gather_once and args.titan_fsdp_reduce_dtype != "float32":
         raise ValueError(
