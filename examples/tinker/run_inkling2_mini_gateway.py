@@ -64,7 +64,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
     unit_token_budget: int | None = None
     balance_data: bool = True
     row_norm_projection: bool = True
-    titan_fsdp_gather_once: bool = True
+    titan_fsdp_gather_once: bool = False
     fused_lm_head: bool = True
     fused_lm_head_chunk_size: int = 4096
     optimizer: str = "adam"

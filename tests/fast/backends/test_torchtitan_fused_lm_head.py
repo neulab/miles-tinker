@@ -629,16 +629,16 @@ def test_inkling2_gateway_launcher_fused_lm_head_flags(monkeypatch):
     args_on = launcher.ScriptArgs()
     assert args_on.fused_lm_head is True
     assert args_on.fused_lm_head_chunk_size == 4096
-    assert args_on.titan_fsdp_gather_once is True
+    assert args_on.titan_fsdp_gather_once is False
     assert args_on.balance_data is True
     launcher.serve()
     assert "--fused-lm-head-logprobs --fused-lm-head-chunk-size 4096" in captured[-1]
-    assert "--titan-fsdp-gather-once" in captured[-1]
+    assert "--titan-fsdp-gather-once" not in captured[-1]
     assert "--balance-data" in captured[-1]
 
-    launcher.serve(fused_lm_head_chunk_size=512, titan_fsdp_gather_once=False, balance_data=False)
+    launcher.serve(fused_lm_head_chunk_size=512, titan_fsdp_gather_once=True, balance_data=False)
     assert "--fused-lm-head-logprobs --fused-lm-head-chunk-size 512" in captured[-1]
-    assert "--titan-fsdp-gather-once" not in captured[-1]
+    assert "--titan-fsdp-gather-once" in captured[-1]
     assert "--balance-data" not in captured[-1]
 
     launcher.serve(fused_lm_head=False)

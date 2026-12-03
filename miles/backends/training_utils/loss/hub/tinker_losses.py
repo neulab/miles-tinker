@@ -362,8 +362,9 @@ def score_centering_loss_function(
             )
             if n_act > 0:
                 packed_hidden_parts.append(logits_chunk.index_select(0, active_idx))
+                tokens_on_dev = tokens_chunk if tokens_chunk.device == logits.device else tokens_chunk.to(logits.device)
                 ids_act = torch.cat(
-                    (tokens_chunk.index_select(0, active_idx).to(torch.long).unsqueeze(-1), cand_ids_act), dim=-1
+                    (tokens_on_dev.index_select(0, active_idx).to(torch.long).unsqueeze(-1), cand_ids_act), dim=-1
                 )
                 packed_ids_parts.append(ids_act)
 

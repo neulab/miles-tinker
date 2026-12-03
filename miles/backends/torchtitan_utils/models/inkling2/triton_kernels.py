@@ -1216,7 +1216,9 @@ if _HAS_TRITON:
             assert 1 <= n <= _BLOCK_ATTN_RES_MAX_N
             srcs = [s.contiguous() for s in sources]
             addend = partial_addend.contiguous() if partial_addend is not None else None
-            q = query.contiguous()
+            # Clone query (1D, [D]) so saved_tensors never aliases an FSDP-unsharded parameter
+            # storage (e.g. LoopQueries.queries) that gets freed when its module returns.
+            q = query.contiguous().clone()
 
             T, D = srcs[0].shape
             block_d = max(64, triton.next_power_of_2(D))
@@ -1307,7 +1309,7 @@ if _HAS_TRITON:
                 grad_q = torch.zeros_like(q) if (n > 1 and ctx.needs_input_grad[0]) else None
 
             if has_addend and ctx.needs_input_grad[1]:
-                grad_addend = grad_srcs[-1].to(addend.dtype)
+                grad_addend = grad_srcs[-1].to(addend.dtype, copy=True)
             else:
                 grad_addend = None
 

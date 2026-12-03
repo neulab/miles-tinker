@@ -376,3 +376,18 @@ def test_triton_kernels_match_reference_on_gpu(tmp_path, monkeypatch):
             rel_err = (p_tri.grad.float() - p_ref.grad.float()).norm() / p_ref.grad.float().norm().clamp(min=1e-5)
             assert rel_err.item() < 5e-2, f"grad mismatch for {name}: rel_l2={rel_err.item():.4e}"
 
+
+def test_titan_fsdp_gather_once_rejected_for_looped_inkling2():
+    from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
+    from tests.fast.backends.test_torchtitan import _args
+
+    with pytest.raises(ValueError, match="looped Inkling2"):
+        validate_torchtitan_args(
+            _args(titan_model_name="inkling2", titan_model_flavor="looped", titan_fsdp_gather_once=True)
+        )
+
+    validate_torchtitan_args(
+        _args(titan_model_name="inkling2", titan_model_flavor="looped", titan_fsdp_gather_once=False)
+    )
+
+
