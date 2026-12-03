@@ -41,7 +41,10 @@ def _build_routing_cache(args, hf_config) -> tuple[RoutingCache | None, bool]:
     num_layers, topk, num_experts = _extract_routing_shape(args, hf_config)
     capture_mode = getattr(args, "tinker_routing_capture_mode", "auto")
     if capture_mode == "auto":
-        capture_mode = "full" if getattr(args, "pause_generation_mode", "in_place") == "retract" else "incremental"
+        # Weight-version-gated incremental capture handles retract-mode weight updates by
+        # invalidating prefix-parent reuse on each base weight push (forcing a fresh full
+        # capture on the first turn after each push and incremental capture within an epoch).
+        capture_mode = "incremental"
     if capture_mode not in ("full", "incremental"):
         raise ValueError(f"unknown routing capture mode: {capture_mode}")
     full_capture = capture_mode == "full"

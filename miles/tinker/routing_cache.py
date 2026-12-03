@@ -49,7 +49,9 @@ DEFAULT_PREFIX_STRIDE = 256
 MIN_CUT = 8
 PREFIX_CANDIDATES = 8
 ROUTING_ID_BITS = 53  # a JSON-safe integer for the SDK's JS-compatible clients
-UNCOVERED = -1  # trainer: rows entirely -1 route through the live router
+# Trainer sentinel for real tokens without cached routing (matches replay_base.LIVE_ROUTER_SENTINEL).
+# Kept distinct from -1 (loss-masked padding) so uncovered datums route through the live router.
+UNCOVERED = -2
 
 
 class RoutingCaptureError(ValueError):
@@ -66,6 +68,7 @@ class RoutingEntry:
     parent_rows: int
     created_at: float
     last_used_at: float
+    weight_version: int = 0
     child_count: int = 0
     pending_count: int = 0
     consumed: bool = False
@@ -116,24 +119,45 @@ class RoutingCache:
         self._full_capture_rows = 0
         self._verified_prefix_rows = 0
         self._full_prefix_mismatches = 0
+        self._weight_version = 0
         # unique per process and across restarts (a stale handle never resolves to a fresh entry)
         self._next_id = (secrets.randbits(ROUTING_ID_BITS - 9) << 8) + 1
+
+    @property
+    def weight_version(self) -> int:
+        with self._lock:
+            return self._weight_version
+
+    def advance_weight_version(self) -> int:
+        """Advance the active weight epoch so post-update samples never inherit pre-update prefix parents.
+
+        Existing entries remain materializable for in-flight/completed trajectories from earlier weights.
+        """
+        with self._lock:
+            self._weight_version += 1
+            return self._weight_version
 
     # -------- lookup --------
 
     def find_prefix_parent(
-        self, tenant: str, prompt_tokens, *, count_hit: bool = True
+        self, tenant: str, prompt_tokens, *, count_hit: bool = True, weight_version: int | None = None
     ) -> tuple[RoutingEntry, int] | None:
         """The cached sequence sharing the longest prefix with ``prompt_tokens``
-        and the number of its rows the new request may reuse (P). Pins the
-        parent until record()/unpin()."""
+        under ``weight_version`` (defaults to the current active version) and the
+        number of its rows the new request may reuse (P). Pins the parent until
+        record()/unpin()."""
         prompt = _as_tokens(prompt_tokens)
         if prompt.size == 0:
             return None
         cuts = _prefix_digests(prompt, self.prefix_stride)
         with self._lock:
+            target_version = self._weight_version if weight_version is None else int(weight_version)
             for cut_len, digest in reversed(cuts):
-                candidates = self._live_candidates((tenant, cut_len, digest))
+                candidates = [
+                    entry
+                    for entry in self._live_candidates((tenant, cut_len, digest))
+                    if entry.weight_version == target_version
+                ]
                 if not candidates:
                     continue
                 # longest common prefix wins; among equals the shortest entry (shallowest chain, so
@@ -163,7 +187,14 @@ class RoutingCache:
 
     # -------- record --------
 
-    def record_full(self, tenant: str, prompt_tokens, generated_tokens, full_rows: np.ndarray) -> int:
+    def record_full(
+        self,
+        tenant: str,
+        prompt_tokens,
+        generated_tokens,
+        full_rows: np.ndarray,
+        weight_version: int | None = None,
+    ) -> int:
         """Store a complete capture, sharing only expert rows verified equal.
 
         Token equality selects a candidate; it never establishes routing equality.
@@ -172,7 +203,8 @@ class RoutingCache:
         rows = self._validated_rows(
             full_rows, expected_rows=len(prompt_tokens) + len(generated_tokens) - 1, parent=None
         )
-        found = self.find_prefix_parent(tenant, prompt_tokens, count_hit=False)
+        ver = self.weight_version if weight_version is None else int(weight_version)
+        found = self.find_prefix_parent(tenant, prompt_tokens, count_hit=False, weight_version=ver)
         parent, prefix_rows = found if found is not None else (None, 0)
         recorded = False
         mismatch = False
@@ -182,7 +214,9 @@ class RoutingCache:
                 self.unpin(parent)
                 parent, prefix_rows = None, 0
             stored_rows = np.array(rows[prefix_rows:], dtype=np.uint8, copy=True)
-            routing_id = self.record(tenant, prompt_tokens, generated_tokens, stored_rows, parent, prefix_rows)
+            routing_id = self.record(
+                tenant, prompt_tokens, generated_tokens, stored_rows, parent, prefix_rows, weight_version=ver
+            )
             recorded = True
             with self._lock:
                 self._full_captures += 1
@@ -217,6 +251,7 @@ class RoutingCache:
         delta_rows: np.ndarray,
         parent: RoutingEntry | None = None,
         parent_rows: int = 0,
+        weight_version: int | None = None,
     ) -> int:
         """Store one sampled sequence's routing; returns its routing_id.
         ``delta_rows`` covers rows [parent_rows, S-1); int32 or uint8."""
@@ -225,6 +260,7 @@ class RoutingCache:
         rows = self._validated_rows(delta_rows, expected_rows=int(tokens.size) - 1 - parent_rows, parent=parent)
         now = self._clock()
         with self._lock:
+            entry_version = self._weight_version if weight_version is None else int(weight_version)
             routing_id = self._mint_id()
             entry = RoutingEntry(
                 routing_id=routing_id,
@@ -235,6 +271,7 @@ class RoutingCache:
                 parent_rows=parent_rows,
                 created_at=now,
                 last_used_at=now,
+                weight_version=entry_version,
             )
             if parent is not None:
                 parent.child_count += 1
@@ -295,6 +332,7 @@ class RoutingCache:
                 "full_capture_rows": self._full_capture_rows,
                 "verified_prefix_rows": self._verified_prefix_rows,
                 "full_prefix_mismatches": self._full_prefix_mismatches,
+                "weight_version": self._weight_version,
             }
 
     def get(self, routing_id: int) -> RoutingEntry | None:

@@ -396,3 +396,139 @@ async def test_push_base_weights_forwards_failed_cell_ids():
         "snapshot_cell_id_to_hashes": {"cell-0": "h0", "cell-1": "h1"},
         "failed_cell_ids": ("cell-1",),
     }
+
+
+@pytest.mark.asyncio
+async def test_incremental_routing_resets_prefix_reuse_on_weight_push_and_separates_padding(monkeypatch):
+    """Weight-version-gated incremental capture:
+    - Reuses prefix parents incrementally within a weight version.
+    - Advances weight_version in _push_base_weights() so the first turn after a push sends start_len=0.
+    - Marks DP padding datums with -1 and uncovered real datums with UNCOVERED (-2).
+    """
+    L, K, E = 2, 2, 8
+    routing = RoutingCache(num_layers=L, topk=K, num_experts=E, prefix_stride=4)
+
+    p1 = [1, 2, 3, 4]
+    g1 = [10, 11]
+    r1 = np.array([[[0, 1], [2, 3]]] * (len(p1) + len(g1) - 1), dtype=np.int32)
+
+    p2 = p1 + g1 + [20, 21]
+    g2 = [30, 31]
+    r2_full = np.array([[[4, 5], [6, 7]]] * (len(p2) + len(g2) - 1), dtype=np.int32)
+
+    p3 = p2 + g2 + [40]
+    g3 = [50]
+    r3_delta = np.array([[[1, 2], [3, 4]]] * (len(p3) + len(g3) - 1 - (len(p2) + len(g2) - 1)), dtype=np.int32)
+
+    def _resp(gen, r_arr):
+        return {
+            "meta_info": {
+                "finish_reason": {"type": "stop"},
+                "output_token_logprobs": [[-0.5, tok] for tok in gen],
+                "routed_experts": pybase64.b64encode(r_arr.astype(np.int32).tobytes()).decode("ascii"),
+            }
+        }
+
+    queue = [_resp(g1, r1), _resp(g2, r2_full), _resp(g3, r3_delta)]
+    posted: list[dict] = []
+
+    async def fake_post(url, body):
+        posted.append(body)
+        return queue.pop(0)
+
+    monkeypatch.setattr("miles.tinker.runtime.post", fake_post)
+
+    class _Info:
+        snapshot_cell_id_to_hashes = {}
+
+    class _Output:
+        failed_cell_ids = ()
+
+    class _Trainer:
+        async def update_weights(self, *, info):
+            return _Output()
+
+    class _IC:
+        async def start_update_weights(self):
+            return _Info()
+
+        async def abort_update_weights(self):
+            pass
+
+        async def end_update_weights(self, *, snapshot_cell_id_to_hashes, failed_cell_ids):
+            pass
+
+    backend = MilesBackend(
+        trainer=_Trainer(),
+        router_url="http://router",
+        lora_layout=None,
+        dp_size=2,
+        train_mode="full",
+        inference_controller=_IC(),
+        routing_cache=routing,
+        routing_policy=ROUTING_POLICY_NATURAL,
+        full_routing_capture=False,
+    )
+    sp = tinker_types.SamplingParams(max_tokens=4).model_dump()
+    req = lambda prompt: {
+        "tenant": "alice",
+        "prompt_tokens": prompt,
+        "sampling_params": sp,
+        "num_samples": 1,
+        "prompt_logprobs": False,
+        "topk_prompt_logprobs": 0,
+    }
+
+    # Turn 1 under v0: full capture (no parent yet)
+    await backend.sample(req(p1), lora_name=None)
+    assert "routed_experts_start_len" not in posted[0]
+    assert routing.weight_version == 0
+
+    # Push base weights -> bumps weight_version to 1
+    await backend._push_base_weights()
+    assert routing.weight_version == 1
+
+    # Turn 2 under v1: must NOT reuse v0 parent -> full capture under v1 (no start_len)
+    await backend.sample(req(p2), lora_name=None)
+    assert "routed_experts_start_len" not in posted[1]
+
+    # Turn 3 under v1: reuses Turn 2's v1 parent incrementally!
+    await backend.sample(req(p3), lora_name=None)
+    assert posted[2]["routed_experts_start_len"] == len(p2) + len(g2) - 1
+
+    # Materialize: v0 Turn 1 still hits, v1 Turn 3 hits, uncached real datum gets UNCOVERED (-2), DP padding gets -1
+    uncached = {
+        "tenant": "alice",
+        "tokens": [99, 98, 97],
+        "target_len": 2,
+        "target_tokens": [98, 97],
+        "sampling_logprobs": [0.0, 0.0],
+        "advantages": [1.0, 1.0],
+    }
+    train_data, covered = backend._materialize_batch([(0, uncached)], need_routing=True, need_topk=False)
+    assert covered == [False]
+    assert np.all(train_data["rollout_routed_experts"][0] == UNCOVERED)
+    assert np.all(train_data["rollout_routed_experts"][1] == -1)
+
+    t1_datum = {
+        "tenant": "alice",
+        "tokens": p1 + g1,
+        "target_len": len(p1) + len(g1) - 1,
+        "target_tokens": (p1 + g1)[1:],
+        "sampling_logprobs": [0.0] * (len(p1) + len(g1) - 1),
+        "advantages": [1.0] * (len(p1) + len(g1) - 1),
+    }
+    t3_datum = {
+        "tenant": "alice",
+        "tokens": p3 + g3,
+        "target_len": len(p3) + len(g3) - 1,
+        "target_tokens": (p3 + g3)[1:],
+        "sampling_logprobs": [0.0] * (len(p3) + len(g3) - 1),
+        "advantages": [1.0] * (len(p3) + len(g3) - 1),
+    }
+    train_data2, covered2 = backend._materialize_batch(
+        [(0, t1_datum), (0, t3_datum)], need_routing=True, need_topk=False
+    )
+    assert covered2 == [True, True]
+    np.testing.assert_array_equal(train_data2["rollout_routed_experts"][0], r1)
+    np.testing.assert_array_equal(train_data2["rollout_routed_experts"][1], np.concatenate([r2_full, r3_delta]))
