@@ -92,6 +92,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # rollouts from piling up onto a single engine (sglang_router defaults to 64 / 1.5).
     router_balance_abs_threshold: int = 6
     router_balance_rel_threshold: float = 1.2
+    # Inference router: "miles" (transparent proxy with prefix-aware routing) or "sglang".
+    # None auto-selects "miles" when R3 or rollout top-K capture is enabled, because
+    # sglang_router <= 0.3.2 strips custom /generate fields such as return_routed_experts,
+    # routed_experts_start_len, and return_flat_raw_output_top_logprobs.
+    router: str | None = None
 
     tinker_port: int = 10613
     max_concurrent_samples: int | None = None
@@ -101,6 +106,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     def __post_init__(self):
         assert self.mode == "full", f"Inkling-2-Mini gateway currently supports --mode full only, got {self.mode!r}"
         assert self.hardware in ("cuda", "rocm"), f"--hardware must be 'cuda' or 'rocm', got {self.hardware!r}"
+        if self.router is None:
+            self.router = "miles" if (self.r3 or self.rollout_top_logprobs_num > 0) else "sglang"
+        assert self.router in ("sglang", "miles"), f"--router must be 'sglang' or 'miles', got {self.router!r}"
         assert self.rollout_num_gpus_per_engine >= 1 and self.rollout_num_gpus % self.rollout_num_gpus_per_engine == 0, (
             f"--rollout-num-gpus ({self.rollout_num_gpus}) must be divisible by "
             f"--rollout-num-gpus-per-engine ({self.rollout_num_gpus_per_engine})"
@@ -159,7 +167,7 @@ def serve(args: ScriptArgs):
         f"{args.actor_num_nodes}x{args.actor_num_gpus_per_node} train + {args.rollout_num_gpus} rollout GPUs "
         f"({args.rollout_num_gpus // args.rollout_num_gpus_per_engine}x TP{args.rollout_num_gpus_per_engine}+EP{args.sglang_ep_size}), "
         f"ctx={args.context_len}, fused_lm_head={args.fused_lm_head}, topk={args.rollout_top_logprobs_num}, "
-        f"r3={args.r3}, port={args.tinker_port}, checkpoints={args.checkpoint_root}"
+        f"r3={args.r3}, router={args.router}, port={args.tinker_port}, checkpoints={args.checkpoint_root}"
     )
 
     # SGLang refuses the final 6 positions of its context to prompts (131066 + 6 = 131072),
@@ -222,6 +230,7 @@ def serve(args: ScriptArgs):
         f"{f'--sglang-bf16-gemm-backend {args.sglang_bf16_gemm_backend} ' if args.sglang_bf16_gemm_backend and args.sglang_bf16_gemm_backend != 'auto' else ''}"
         f"--sglang-chunked-prefill-size {args.sglang_chunked_prefill_size} "
         f"--sglang-max-running-requests {args.sglang_max_running_requests} "
+        f"--router {args.router} "
         f"--router-balance-abs-threshold {args.router_balance_abs_threshold} "
         f"--router-balance-rel-threshold {args.router_balance_rel_threshold} "
         "--sglang-decode-log-interval 1000 "
