@@ -38,12 +38,23 @@ def test_critic_ppo_preserves_weights_and_does_not_mutate_inputs():
     assert payload == before
 
 
-@pytest.mark.parametrize("field", ["values", "returns", "weights"])
+@pytest.mark.parametrize("field", ["returns", "weights"])
 def test_backward_requires_each_critic_field(field):
     payload = sdk_payload()
     del payload["rows"][0][field]
     with pytest.raises(UserInputError, match="missing"):
         validate_model_pass("critic", "forward_backward", payload)
+
+
+def test_old_values_are_optional_but_needed_by_every_row_or_none_and_to_clip():
+    payload = sdk_payload()
+    del payload["rows"][0]["values"]
+    validate_model_pass("critic", "forward_backward", payload)
+    with pytest.raises(UserInputError, match="value_clip"):
+        validate_model_pass("critic", "forward_backward", {**payload, "loss_fn_config": {"value_clip": 0.2}})
+    mixed = {**payload, "rows": [payload["rows"][0], sdk_payload()["rows"][0]]}
+    with pytest.raises(UserInputError, match="missing"):
+        validate_model_pass("critic", "forward_backward", mixed)
 
 
 @pytest.mark.parametrize(

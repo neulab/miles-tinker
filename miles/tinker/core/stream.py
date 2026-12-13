@@ -34,7 +34,9 @@ class PendingRequest:
         if self.command.kind == "forward_only":
             return ("forward_only", role)
         config = self.command.payload.get("loss_fn_config") or {}
-        return ("forward_backward", role, self.command.payload["loss_fn"], tuple(sorted(config.items())))
+        # A critic's rows train with old values to clip around or without: one unit's rows are all of one kind.
+        clipped = any("values" in row for row in self.command.payload["rows"][:1])
+        return ("forward_backward", role, self.command.payload["loss_fn"], tuple(sorted(config.items())), clipped)
 
 
 class ModelStream:

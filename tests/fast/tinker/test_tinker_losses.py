@@ -148,6 +148,21 @@ def test_critic_ppo_clipping_weights_padding_and_fixed_targets(losses):
     assert all("logprobs" not in output and not output["values"].requires_grad for output in outputs)
 
 
+def test_critic_ppo_without_old_values_is_the_weighted_squared_error(losses):
+    batch, logits = _batch(
+        [[0.8, -0.8, 3.0], [9.0]],
+        [[1, 1, 1], [0]],
+        model_role="critic",
+        returns=[[1.0, 1.0, 1.0], [1.0]],
+        loss_weights=[[1.0, 2.0, 0.0], [0.0]],
+        loss_fn_config={},
+    )
+    loss, _ = losses.TINKER_LOSS_FUNCTIONS["ppo"](Namespace(), batch, logits, None)
+    assert loss.item() == pytest.approx(0.04 + 2 * 3.24)
+    loss.backward()
+    torch.testing.assert_close(logits.grad, torch.tensor([-0.4, -7.2, 0.0, 0.0]))
+
+
 @pytest.mark.parametrize("clip", [0.0, 0.2, 1.0])
 def test_sdk_critic_matches_native_value_loss_with_the_same_reduction(losses, monkeypatch, clip):
     from miles.backends.training_utils.loss_hub import losses as native

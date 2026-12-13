@@ -20,6 +20,10 @@ def validate_model_pass(role: ModelRole, kind: str, payload: dict) -> None:
     config = payload.get("loss_fn_config") or {}
     if set(config) - {"value_clip"}:
         raise UserInputError("critic ppo only accepts value_clip in loss_fn_config")
+    # Old values are what value_clip clips around: without them the loss is the plain squared error.
+    clipped = any("values" in row for row in payload["rows"])
+    if "value_clip" in config and kind == "forward_backward" and not clipped:
+        raise UserInputError("value_clip clips around each datum's values; send values, or leave value_clip out")
     clip = config.get("value_clip", 0.2)
     if not isinstance(clip, (int, float)) or not math.isfinite(clip) or clip < 0:
         raise UserInputError("value_clip must be finite and nonnegative")
@@ -27,7 +31,7 @@ def validate_model_pass(role: ModelRole, kind: str, payload: dict) -> None:
         if "old_values" in row or "loss_mask" in row:
             raise UserInputError("critic ppo uses values and weights instead of old_values/loss_mask")
         if kind == "forward_backward":
-            missing = {"values", "returns", "weights"} - row.keys()
+            missing = ({"returns", "weights"} | ({"values"} if clipped else set())) - row.keys()
             if missing:
                 raise UserInputError(f"critic datum {index} missing {sorted(missing)}")
         for key in ("values", "returns", "weights"):

@@ -161,7 +161,7 @@ def ppo_value_loss_function(
     logits: torch.Tensor,
     sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Native PPO value clipping with the SDK's client-weighted sum reduction."""
+    """Native PPO value clipping with the SDK's client-weighted sum reduction; the squared error without old values."""
     values = get_values(
         logits,
         args=args,
@@ -171,11 +171,16 @@ def ppo_value_loss_function(
         max_seq_lens=batch.get("max_seq_lens"),
     )["values"]
     clip = (batch.get("loss_fn_config") or {}).get("value_clip", PPO_DEFAULTS["value_clip"])
+    old_values = batch.get("values") or [None] * len(values)
     per_sample = []
     for value, old, target, weights in zip(
-        values, batch["values"], batch["returns"], batch["loss_weights"], strict=True
+        values, old_values, batch["returns"], batch["loss_weights"], strict=True
     ):
-        error = compute_clipped_value_loss(value, _like(old, value).detach(), _like(target, value).detach(), clip)
+        target = _like(target, value).detach()
+        if old is None:
+            error = (value - target) ** 2
+        else:
+            error = compute_clipped_value_loss(value, _like(old, value).detach(), target, clip)
         per_sample.append((error * _like(weights, value).detach()).sum())
     return _finish(batch, logits, values, per_sample, output_key="values")
 
