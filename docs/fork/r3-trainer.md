@@ -21,7 +21,7 @@ row of shape `[len(tokens) - 1, L, K]` (L = `--num-layers` main-decoder layers,
 MTP excluded; K = `--moe-router-topk`); row `i` is the routing used when token
 `i` was the input. The gateway ships it for every row of the unit, DP pad rows
 included (`[1, L, K]` of -1), and a datum without cached routing arrives as an
-all -1 tensor. `fill_replay_data` asserts `rows == tokens - 1` per sample,
+all -2 tensor (`LIVE_ROUTER_SENTINEL`). `fill_replay_data` asserts `rows == tokens - 1` per sample,
 appends one -1 row per sample (the loss-masked final token), concatenates the
 microbatch, pads to `tp_size * data_pad_size_multiplier`, slices the
 sequence-parallel region and hands each MoE layer its `[:, layer]` column
@@ -56,15 +56,17 @@ Without the flag nothing changes; with the flag but no
 
 ## Natural fallback for uncovered rows
 
-`BaseReplayManager._get_replay_result` used to replace rows that were entirely
--1 (padding) with `arange % num_experts`, i.e. experts 0..K-1 regardless of the
-scores. On the gateway path such rows are also the datums whose routing the
-cache could not supply (`--tinker-routing-replay-policy natural`), so they now
-take the live router's own top-k: `old_topk_fn(scores, topk)` (Megatron's
-`_compute_topk` returns `(values, indices)`; the indices are cast to the
-replayed dtype). Rows with some valid picks keep their -1 padding unchanged
-(the gateway never produces them). Coverage is reported by the gateway
-(`routing_uncovered_datums` / `routing_uncovered_rows` in the optim metrics).
+`BaseReplayManager._get_replay_result` replaces rows that are entirely `-1`
+(loss-masked sequence/CP/BSHD padding) with `arange % num_experts` via
+`fill_replay_padding` to keep expert load balanced. Uncovered real datums on
+the gateway path (`--tinker-routing-replay-policy natural`) instead carry the
+distinct sentinel `LIVE_ROUTER_SENTINEL = -2`, which `RoutingReplayManager`
+(`supports_live_router_fallback = True`) routes branchlessly (fullgraph
+`torch.compile`-safe) through the live router's own top-k:
+`old_topk_fn(scores, topk)` (Megatron's `_compute_topk` returns
+`(values, indices)`; the indices are cast to the replayed dtype). Coverage is
+reported by the gateway (`routing_uncovered_datums` / `routing_uncovered_rows`
+in the optim metrics).
 
 ## Sequence parallelism
 
