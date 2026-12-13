@@ -225,3 +225,169 @@ def test_activation_checkpoint_retains_routing_decisions_across_backward(tmp_pat
         else:
             assert p_ac.grad is not None, f"missing grad for {name}"
             torch.testing.assert_close(p_ac.grad, p_no_ac.grad, rtol=1e-2, atol=1e-2)
+
+
+def test_memory_efficient_inkling2_ops_match_reference_forward_and_backward(monkeypatch):
+    from miles.backends.torchtitan_utils.models.inkling2 import layers as inkling2_layers
+
+    torch.manual_seed(0)
+
+    # 1. SoftcappedSwiGLU chunked autograd function vs direct fp32 reference (across multiple chunks + empty input)
+    monkeypatch.setattr(inkling2_layers, "_SWIGLU_CHUNK_ROWS", 7)
+    act = inkling2_layers.SoftcappedSwiGLU.Config(gate_cap=4.0, up_cap=25.0).build()
+    for rows in (0, 23):
+        g_ref = torch.randn(rows, 16, dtype=torch.bfloat16, requires_grad=True)
+        u_ref = torch.randn(rows, 16, dtype=torch.bfloat16, requires_grad=True)
+        g_opt = g_ref.detach().clone().requires_grad_(True)
+        u_opt = u_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn(rows, 16, dtype=torch.bfloat16)
+
+        gf, uf = g_ref.float(), u_ref.float()
+        out_ref = (4.0 * torch.tanh(gf / 4.0) * torch.sigmoid(gf) * 25.0 * torch.tanh(uf / 25.0)).to(torch.bfloat16)
+        out_ref.backward(grad_out)
+
+        out_opt = act._activation_fn(g_opt, u_opt)
+        out_opt.backward(grad_out)
+
+        torch.testing.assert_close(out_opt, out_ref)
+        torch.testing.assert_close(g_opt.grad, g_ref.grad)
+        torch.testing.assert_close(u_opt.grad, u_ref.grad)
+
+    # 2. Static ShortConv autograd function vs direct fp32 reference (including packed multi-doc positions)
+    sconv = inkling2_layers.ShortConv.Config(channels=12, kernel_size=4, dynamic=False).build()
+    with torch.no_grad():
+        sconv.weight.copy_(torch.randn_like(sconv.weight) * 0.2)
+    positions = torch.tensor([0, 1, 2, 3, 4, 0, 1, 2, 0, 1], dtype=torch.long)
+    x_opt = torch.randn(10, 12, dtype=torch.bfloat16, requires_grad=True)
+    x_ref = x_opt.detach().clone().requires_grad_(True)
+    w_ref = sconv.weight.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(10, 12, dtype=torch.bfloat16)
+
+    out_opt = sconv(x_opt, positions)
+    out_opt.backward(grad_out)
+
+    x_f = x_ref.float()
+    static_ref = w_ref.squeeze(1).to(x_ref.dtype).float()
+    acc = x_f
+    for lag in range(4):
+        shifted = x_f if lag == 0 else torch.nn.functional.pad(x_f[:-lag], (0, 0, lag, 0))
+        shifted = shifted * (positions >= lag).unsqueeze(-1)
+        acc = acc + shifted * static_ref[:, 3 - lag]
+    out_ref = (acc * sconv.scale).to(x_ref.dtype)
+    out_ref.backward(grad_out)
+
+    torch.testing.assert_close(out_opt, out_ref)
+    torch.testing.assert_close(x_opt.grad, x_ref.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(sconv.weight.grad, w_ref.grad, rtol=1e-3, atol=1e-3)
+
+    # 3. block_attn_res vs einsum reference
+    blocks = [torch.randn(11, 16, dtype=torch.bfloat16, requires_grad=True) for _ in range(4)]
+    partial = torch.randn(11, 16, dtype=torch.bfloat16, requires_grad=True)
+    query = torch.randn(16, dtype=torch.float32, requires_grad=True)
+    blocks_ref = [b.detach().clone().requires_grad_(True) for b in blocks]
+    partial_ref = partial.detach().clone().requires_grad_(True)
+    query_ref = query.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(11, 16, dtype=torch.float32)
+
+    out_opt = inkling2_layers.block_attn_res(blocks, partial, query)
+    out_opt.backward(grad_out)
+
+    values = torch.stack([s.float() for s in (*blocks_ref, partial_ref)])
+    inv_rms = torch.rsqrt(values.square().mean(dim=-1) + inkling2_layers._RMS_EPS)
+    eff_q = query_ref.float() * (values.shape[-1] ** -0.5)
+    probs = torch.softmax(torch.einsum("ntd,d,nt->tn", values, eff_q, inv_rms), dim=-1)
+    out_ref = torch.einsum("tn,ntd->td", probs, values * inv_rms.unsqueeze(-1))
+    out_ref.backward(grad_out)
+
+    torch.testing.assert_close(out_opt, out_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(query.grad, query_ref.grad, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(partial.grad, partial_ref.grad, rtol=1e-2, atol=1e-2)
+    for b, b_ref in zip(blocks, blocks_ref, strict=True):
+        torch.testing.assert_close(b.grad, b_ref.grad, rtol=1e-2, atol=1e-2)
+
+
+def test_compute_doc_bounds_matches_packed_doc_ids():
+    from miles.backends.torchtitan_utils.models.inkling2.layers import PackedDocs
+
+    for doc_lens in ([1], [1, 1, 1], [5, 1, 13, 64, 3]):
+        positions = torch.cat([torch.arange(n, dtype=torch.long) for n in doc_lens])
+        docs = PackedDocs.build(positions, n_floor=16, alpha=0.1)
+        doc_starts, doc_ends = docs.doc_bounds()
+        for q in range(positions.numel()):
+            same = (docs.doc_ids == docs.doc_ids[q]).nonzero(as_tuple=False).squeeze(-1)
+            assert doc_starts[q].item() == same[0].item()
+            assert doc_ends[q].item() == same[-1].item() + 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA/ROCm GPU")
+def test_triton_kernels_match_reference_on_gpu(tmp_path, monkeypatch):
+    from tests.fast.backends.inkling2_tiny import as_trained
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    _, model_ref = random_model(tmp_path / "ref")
+    model_ref = as_trained(model_ref).to(device).train()
+    model_ref.activation_checkpoint = True
+    model_ref._skip_lm_head = True
+
+    _, model_tri = random_model(tmp_path / "tri")
+    model_tri = as_trained(model_tri).to(device).train()
+    model_tri.load_state_dict(model_ref.state_dict())
+    model_tri.activation_checkpoint = True
+    model_tri._skip_lm_head = True
+
+    positions = torch.cat([torch.arange(n, device=device, dtype=torch.long) for n in (1, 19, 35, 1, 77)])
+    tokens = torch.randint(0, TEXT_CONFIG["vocab_size"], (positions.numel(),), device=device, dtype=torch.long)
+    grad_out = torch.randn(positions.numel(), TEXT_CONFIG["hidden_size"], device=device, dtype=torch.bfloat16)
+
+    # Replay exact MoE router top-k indices from the reference pass into the Triton pass
+    # so discrete bf16 tie-break flips in random-init routers do not mask kernel parity.
+    orig_topk = torch.topk
+    recorded_topk: list[torch.Tensor] = []
+
+    def _record_topk(inp, k, dim=-1, largest=True, sorted=True, *, out=None):
+        res = orig_topk(inp, k, dim=dim, largest=largest, sorted=sorted)
+        recorded_topk.append(res.indices.detach().clone())
+        return res
+
+    monkeypatch.setattr(torch, "topk", _record_topk)
+    monkeypatch.setenv("MILES_INKLING2_TRITON", "0")
+    out_ref = model_ref(tokens, positions)
+    out_ref.backward(grad_out)
+
+    topk_iter = iter(recorded_topk)
+
+    def _replay_topk(inp, k, dim=-1, largest=True, sorted=True, *, out=None):
+        idx = next(topk_iter)
+        return torch.return_types.topk((inp.gather(dim, idx), idx))
+
+    monkeypatch.setattr(torch, "topk", _replay_topk)
+    monkeypatch.setenv("MILES_INKLING2_TRITON", "1")
+    out_tri = model_tri(tokens, positions)
+    out_tri.backward(grad_out)
+    monkeypatch.setattr(torch, "topk", orig_topk)
+
+    torch.testing.assert_close(out_tri, out_ref, rtol=3e-2, atol=3e-2)
+    for (name, p_tri), (_, p_ref) in zip(model_tri.named_parameters(), model_ref.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_tri.grad is None, f"unexpected grad for {name}"
+        else:
+            assert p_tri.grad is not None, f"missing grad for {name}"
+            rel_err = (p_tri.grad.float() - p_ref.grad.float()).norm() / p_ref.grad.float().norm().clamp(min=1e-5)
+            assert rel_err.item() < 5e-2, f"grad mismatch for {name}: rel_l2={rel_err.item():.4e}"
+
+
+def test_titan_fsdp_gather_once_rejected_for_looped_inkling2():
+    from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
+    from tests.fast.backends.test_torchtitan import _args
+
+    with pytest.raises(ValueError, match="looped Inkling2"):
+        validate_torchtitan_args(
+            _args(titan_model_name="inkling2", titan_model_flavor="looped", titan_fsdp_gather_once=True)
+        )
+
+    validate_torchtitan_args(
+        _args(titan_model_name="inkling2", titan_model_flavor="looped", titan_fsdp_gather_once=False)
+    )
+
+

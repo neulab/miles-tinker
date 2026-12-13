@@ -4,12 +4,27 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.tensor import DTensor
 from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.activation import BinaryActivationFn
 from torchtitan.models.common.linear import Linear
 
+from .triton_kernels import (
+    block_attn_res_triton,
+    can_use_block_attn_res_triton,
+    compute_doc_bounds,
+    gated_mix_triton,
+    pair_rms_norm_concat_triton,
+    relative_attention_triton,
+    short_conv_dynamic_triton,
+    short_conv_static_triton,
+    softcapped_swiglu_triton,
+    triton_enabled,
+)
+
 _RMS_EPS = 1e-6
+_SWIGLU_CHUNK_ROWS = 65536
 
 
 class Inkling2RMSNorm(Module):
@@ -47,6 +62,8 @@ def block_attn_res(
     (``attn_res_normalize_values``); the output is fp32.
     """
     sources = [*blocks, partial] if partial is not None else list(blocks)
+    if can_use_block_attn_res_triton(sources, query, partial_addend):
+        return block_attn_res_triton(sources, query, partial_addend)
     values = torch.stack([source.float() for source in sources])
     if partial_addend is not None:
         values = torch.cat([values[:-1], (values[-1] + partial_addend.float()).unsqueeze(0)])
@@ -54,9 +71,10 @@ def block_attn_res(
     if values.shape[0] == 1:
         return values[0] * inv_rms[0].unsqueeze(-1)
     effective_query = query.float() * (values.shape[-1] ** -0.5)
-    logits = torch.einsum("ntd,d,nt->tn", values, effective_query, inv_rms)
+    logits = (values @ effective_query).transpose(0, 1) * inv_rms.transpose(0, 1)
     probabilities = torch.softmax(logits, dim=-1)
-    return torch.einsum("tn,ntd->td", probabilities, values * inv_rms.unsqueeze(-1))
+    weights = probabilities.transpose(0, 1) * inv_rms
+    return (weights.unsqueeze(-1) * values).sum(dim=0)
 
 
 class ResidualQuery(Module):
@@ -79,6 +97,51 @@ class ResidualQuery(Module):
         # read through a call so FSDP unshards the query first; clone because FSDP frees the unsharded
         # storage as soon as this module's forward returns
         return self.query.clone()
+
+
+class _ShortConvStaticFn(torch.autograd.Function):
+    """Memory-efficient static causal depthwise short-conv; saves bf16 x instead of W fp32 shifted copies."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, static_w: torch.Tensor, positions: torch.Tensor, scale: float
+    ) -> torch.Tensor:
+        ctx.save_for_backward(x, static_w, positions)
+        ctx.scale = scale
+        x_f = x.float()
+        width = static_w.shape[1]
+        acc = x_f.clone()
+        for lag in range(width):
+            if lag >= x_f.shape[0]:
+                break
+            shifted = x_f if lag == 0 else F.pad(x_f[:-lag], (0, 0, lag, 0))
+            shifted = shifted * (positions >= lag).unsqueeze(-1)
+            acc.add_(shifted * static_w[:, width - 1 - lag])
+        return (acc * scale).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, static_w, positions = ctx.saved_tensors
+        scale = ctx.scale
+        x_f = x.float()
+        go = grad_out.float() * scale
+        width = static_w.shape[1]
+        grad_x = go.clone()
+        grad_w = torch.zeros_like(static_w)
+        for lag in range(width):
+            if lag >= x_f.shape[0]:
+                break
+            mask = (positions >= lag).unsqueeze(-1)
+            go_masked = go * mask
+            shifted = x_f if lag == 0 else F.pad(x_f[:-lag], (0, 0, lag, 0))
+            w_idx = width - 1 - lag
+            grad_w[:, w_idx] = (go_masked * shifted).sum(dim=0)
+            g_shifted = go_masked * static_w[:, w_idx]
+            if lag == 0:
+                grad_x.add_(g_shifted)
+            else:
+                grad_x[:-lag].add_(g_shifted[lag:])
+        return grad_x.to(x.dtype), grad_w, None, None
 
 
 class ShortConv(Module):
@@ -119,8 +182,18 @@ class ShortConv(Module):
     def forward(
         self, x: torch.Tensor, positions: torch.Tensor, dynamic_input: torch.Tensor | None = None
     ) -> torch.Tensor:
-        x_f = x.float()
+        if not self.dynamic and not isinstance(x, DTensor):
+            static = self.weight.squeeze(1).to(x.dtype).float()
+            if triton_enabled(x):
+                return short_conv_static_triton(x, static, positions, self.scale)
+            return _ShortConvStaticFn.apply(x, static, positions, self.scale)
         width = self.kernel_size
+        if self.dynamic and not isinstance(x, DTensor) and triton_enabled(x):
+            dynamic = F.linear(dynamic_input.to(x.dtype), self.weight_proj.to(x.dtype)).float()
+            dynamic = dynamic.view(x.shape[0], self.n_heads, width)
+            static = self.static_w.float()
+            return short_conv_dynamic_triton(x, static, dynamic, positions, self.scale)
+        x_f = x.float()
         if self.dynamic:
             dynamic = F.linear(dynamic_input.to(x.dtype), self.weight_proj.to(x.dtype)).float()
             dynamic = dynamic.view(x.shape[0], self.n_heads, width)
@@ -201,12 +274,18 @@ class PackedDocs:
     doc_ids: torch.Tensor
     log_scaling_tau: torch.Tensor
     _masks: dict
+    _doc_bounds: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @classmethod
     def build(cls, positions: torch.Tensor, *, n_floor: int, alpha: float) -> "PackedDocs":
         doc_ids = torch.cumsum((positions == 0).int(), dim=0) - 1
         tau = 1.0 + alpha * torch.log(torch.clamp((positions + 1).float() / n_floor, min=1.0))
         return cls(positions=positions, doc_ids=doc_ids, log_scaling_tau=tau, _masks={})
+
+    def doc_bounds(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._doc_bounds is None:
+            self._doc_bounds = compute_doc_bounds(self.positions)
+        return self._doc_bounds
 
     def block_mask(self, window: int | None):
         if window not in self._masks:
@@ -234,6 +313,14 @@ def relative_attention(
     scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """softmax(scale * q.k + rel[q, h, q - k]) v over causal same-document keys; returns (out fp32 [T,H,D], lse [T,H])."""
+    if (
+        triton_enabled(q_THD)
+        and not isinstance(k_TKD, DTensor)
+        and not isinstance(v_TKD, DTensor)
+        and not isinstance(rel_THE, DTensor)
+    ):
+        doc_starts, doc_ends = docs.doc_bounds()
+        return relative_attention_triton(q_THD, k_TKD, v_TKD, rel_THE, doc_starts, doc_ends, window=window, scale=scale)
     extent = rel_THE.shape[-1]
     rel_HTE = rel_THE.permute(1, 0, 2).contiguous()
 
@@ -329,6 +416,69 @@ class Inkling2Attention(Module):
         return self.wo_ud(out.reshape(tokens, -1).to(q_in.dtype))
 
 
+class _SoftcappedSwiGLUFn(torch.autograd.Function):
+    """Chunked FP32 softcapped SwiGLU saving only native-dtype (gate, up) for backward."""
+
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+        ctx.save_for_backward(gate, up)
+        ctx.gate_cap = gate_cap
+        ctx.up_cap = up_cap
+        out = torch.empty_like(gate)
+        flat_gate = gate.reshape(-1, gate.shape[-1])
+        flat_up = up.reshape(-1, up.shape[-1])
+        flat_out = out.reshape(-1, out.shape[-1])
+        n_rows = flat_gate.shape[0]
+        chunk = _SWIGLU_CHUNK_ROWS
+        for start in range(0, n_rows, chunk):
+            end = min(start + chunk, n_rows)
+            g = flat_gate[start:end].float()
+            u = flat_up[start:end].float()
+            cg = gate_cap * torch.tanh(g / gate_cap) if gate_cap > 0 else g
+            cu = up_cap * torch.tanh(u / up_cap) if up_cap > 0 else u
+            flat_out[start:end] = (cg * torch.sigmoid(g) * cu).to(gate.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up = ctx.saved_tensors
+        gate_cap = ctx.gate_cap
+        up_cap = ctx.up_cap
+        grad_gate = torch.empty_like(gate)
+        grad_up = torch.empty_like(up)
+        flat_gate = gate.reshape(-1, gate.shape[-1])
+        flat_up = up.reshape(-1, up.shape[-1])
+        flat_go = grad_out.reshape(-1, grad_out.shape[-1])
+        flat_gg = grad_gate.reshape(-1, grad_gate.shape[-1])
+        flat_gu = grad_up.reshape(-1, grad_up.shape[-1])
+        n_rows = flat_gate.shape[0]
+        chunk = _SWIGLU_CHUNK_ROWS
+        for start in range(0, n_rows, chunk):
+            end = min(start + chunk, n_rows)
+            g = flat_gate[start:end].float()
+            u = flat_up[start:end].float()
+            go = flat_go[start:end].float()
+            if gate_cap > 0:
+                tg = torch.tanh(g / gate_cap)
+                cg = gate_cap * tg
+                dcg = 1.0 - tg * tg
+            else:
+                cg = g
+                dcg = 1.0
+            if up_cap > 0:
+                tu = torch.tanh(u / up_cap)
+                cu = up_cap * tu
+                dcu = 1.0 - tu * tu
+            else:
+                cu = u
+                dcu = 1.0
+            sig = torch.sigmoid(g)
+            dsig = sig * (1.0 - sig)
+            flat_gg[start:end] = (go * cu * (dcg * sig + cg * dsig)).to(gate.dtype)
+            flat_gu[start:end] = (go * cg * sig * dcu).to(up.dtype)
+        return grad_gate, grad_up, None, None
+
+
 class SoftcappedSwiGLU(BinaryActivationFn):
     """softcap(gate) * sigmoid(gate) * softcap(up); the sigmoid sees the uncapped gate."""
 
@@ -342,6 +492,10 @@ class SoftcappedSwiGLU(BinaryActivationFn):
         self.up_cap = config.up_cap
 
     def _activation_fn(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if not isinstance(gate, DTensor) and not isinstance(up, DTensor):
+            if triton_enabled(gate):
+                return softcapped_swiglu_triton(gate, up, self.gate_cap, self.up_cap)
+            return _SoftcappedSwiGLUFn.apply(gate, up, self.gate_cap, self.up_cap)
         gate_f, up_f = gate.float(), up.float()
         capped_gate = self.gate_cap * torch.tanh(gate_f / self.gate_cap) if self.gate_cap > 0 else gate_f
         capped_up = self.up_cap * torch.tanh(up_f / self.up_cap) if self.up_cap > 0 else up_f
@@ -368,6 +522,17 @@ class MessageController(Module):
         nn.init.zeros_(self.forget_weight)
 
     def forward(self, destination: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+        if (
+            triton_enabled(destination)
+            and not isinstance(message, DTensor)
+            and destination.ndim == 2
+            and destination.shape[-1] <= 4096
+        ):
+            flat_norm = pair_rms_norm_concat_triton(destination, message)
+            hidden = F.linear(flat_norm, self.down_weight.bfloat16())
+            gain = F.linear(hidden, self.gain_weight.bfloat16())
+            forget = F.linear(hidden, self.forget_weight.bfloat16())
+            return gated_mix_triton(destination, message, gain, forget)
         normalized = _rms_normalize(torch.stack((destination.float(), message.float()), dim=1))
         hidden = F.linear(normalized.flatten(1).bfloat16(), self.down_weight.bfloat16())
         gain = F.linear(hidden, self.gain_weight.bfloat16()).float()

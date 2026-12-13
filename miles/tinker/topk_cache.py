@@ -21,9 +21,8 @@ Index alignment
 
 import threading
 import time
-from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -32,10 +31,11 @@ from miles.rollout.generate_utils.rollout_topk_logprobs import _decode_flat_outp
 from miles.tinker.routing_cache import (
     DEFAULT_PREFIX_STRIDE,
     DEFAULT_TTL_S,
-    PREFIX_CANDIDATES,
     _as_tokens,
     _lcp,
     _prefix_digests,
+    _push_prefix_candidate,
+    _remove_prefix_candidate,
 )
 
 DEFAULT_TOPK_MAX_BYTES = 34_359_738_368  # 32 GiB
@@ -98,7 +98,7 @@ def decode_output_top_logprobs(meta: Mapping[str, Any], k: int) -> tuple[np.ndar
     return ids, logps
 
 
-@dataclass
+@dataclass(slots=True)
 class TopkEntry:
     entry_id: int
     tenant: str
@@ -111,7 +111,7 @@ class TopkEntry:
     created_at: float
     last_used_at: float
     child_count: int = 0
-    cut_keys: list[tuple] = field(default_factory=list)
+    cut_keys: tuple[tuple[str, int, bytes], ...] = ()
 
     @property
     def nbytes(self) -> int:
@@ -141,7 +141,8 @@ class TopkCache:
         self._clock = clock
         self._lock = threading.RLock()
         self._entries: dict[int, TopkEntry] = {}
-        self._by_prefix: dict[tuple, deque] = {}
+        # Tuples of ints (not deques) so CPython's cyclic GC untracks them and gen-2 GC stays O(1) ms.
+        self._by_prefix: dict[tuple[str, int, bytes], tuple[int, ...]] = {}
         self._bytes = 0
         self._next_id = 1
         self._records = 0
@@ -272,22 +273,20 @@ class TopkCache:
     # -------- internals --------
 
     def _index(self, entry: TopkEntry) -> None:
-        for cut_len, digest in _prefix_digests(entry.tokens, self.prefix_stride):
+        # When linked to a live parent (pinned via child_count >= 1), all cuts strictly
+        # before the anchor at parent_lcp are already indexed by the parent; only index
+        # the anchor cut + cuts beyond parent_lcp to avoid O(turns^2) index growth.
+        anchor = entry.parent_lcp if entry.parent_id is not None else 0
+        cut_keys = []
+        for cut_len, digest in _prefix_digests(entry.tokens, self.prefix_stride, min_cut_anchor=anchor):
             key = (entry.tenant, cut_len, digest)
-            self._by_prefix.setdefault(key, deque(maxlen=PREFIX_CANDIDATES)).appendleft(entry.entry_id)
-            entry.cut_keys.append(key)
+            _push_prefix_candidate(self._by_prefix, key, entry.entry_id)
+            cut_keys.append(key)
+        entry.cut_keys = tuple(cut_keys)
 
     def _unindex(self, entry: TopkEntry) -> None:
         for key in entry.cut_keys:
-            candidates = self._by_prefix.get(key)
-            if candidates is None:
-                continue
-            try:
-                candidates.remove(entry.entry_id)
-            except ValueError:
-                pass
-            if not candidates:
-                del self._by_prefix[key]
+            _remove_prefix_candidate(self._by_prefix, key, entry.entry_id)
 
     def _live_candidates(self, key: tuple) -> list[TopkEntry]:
         ids = self._by_prefix.get(key)

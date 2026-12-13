@@ -7,6 +7,7 @@ Per-datum outputs are gathered across the CP group; the loss stays a local-shard
 
 from argparse import Namespace
 from collections.abc import Callable
+import os
 
 import torch
 import torch.distributed as dist
@@ -300,15 +301,183 @@ def score_centering_loss_function(
     per_datum_losses: list[torch.Tensor] = []
     per_datum_metrics: list[dict[str, torch.Tensor]] = []
 
-    chunks = _iter_response_chunks(
-        logits,
-        args=args,
-        unconcat_tokens=label_tokens,
-        total_lengths=batch["total_lengths"],
-        response_lengths=batch["response_lengths"],
-        max_seq_lens=batch.get("max_seq_lens", None),
-        include_response_indices=True,
+    chunks = list(
+        _iter_response_chunks(
+            logits,
+            args=args,
+            unconcat_tokens=label_tokens,
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            max_seq_lens=batch.get("max_seq_lens", None),
+            include_response_indices=True,
+        )
     )
+
+    if fused_lm_head.is_active() and os.environ.get("MILES_SCORE_CENTERING_ACTIVE_ONLY", "1") != "0":
+        datum_records = []
+        packed_hidden_parts: list[torch.Tensor] = []
+        packed_ids_parts: list[torch.Tensor] = []
+        max_k = 0
+        for i, (logits_chunk, tokens_chunk, response_indices) in enumerate(chunks):
+            mask = _as_tensor_like(local_masks_raw[i], logits_chunk).float()
+            adv = torch.as_tensor(local_advantages[i], dtype=torch.float32, device=logits.device).detach()
+            if topk_ids_list is not None and topk_logps_list is not None and topk_ids_list[i] is not None:
+                raw_ids = torch.as_tensor(topk_ids_list[i])
+                raw_logps = torch.as_tensor(topk_logps_list[i])
+                if isinstance(response_indices, range):
+                    sl = slice(response_indices.start, response_indices.stop, response_indices.step)
+                    local_ids = raw_ids[sl]
+                    local_logps = raw_logps[sl]
+                else:
+                    pos_idx = torch.as_tensor(list(response_indices), dtype=torch.long, device=raw_ids.device)
+                    local_ids = raw_ids[pos_idx]
+                    local_logps = raw_logps[pos_idx]
+                has_cand = (local_ids >= 0).any(dim=-1).to(device=logits.device)
+            else:
+                local_ids = None
+                local_logps = None
+                has_cand = torch.zeros(logits_chunk.shape[0], dtype=torch.bool, device=logits.device)
+
+            # In Tinker, loss_masks is all-ones for every non-padding datum; prompt/tool tokens are
+            # masked by advantages == 0 and topk_ids == -1. Filter to scored tokens so the fused LM
+            # head skips inactive prompt/tool positions (~75-85% of multi-turn agent trajectories).
+            active_mask = (mask > 0) & ((adv != 0) | has_cand)
+            active_idx = active_mask.nonzero(as_tuple=False).squeeze(-1)
+            n_act = int(active_idx.numel())
+            if local_ids is not None:
+                if n_act > 0:
+                    act_for_ids = active_idx if local_ids.device == active_idx.device else active_idx.to(device=local_ids.device)
+                    cand_ids_act = local_ids[act_for_ids].to(device=logits.device, dtype=torch.long)
+                    cand_logps_act = local_logps[act_for_ids].to(device=logits.device, dtype=torch.float32)
+                else:
+                    k_i = int(local_ids.shape[-1])
+                    cand_ids_act = torch.empty((0, k_i), dtype=torch.long, device=logits.device)
+                    cand_logps_act = torch.empty((0, k_i), dtype=torch.float32, device=logits.device)
+            else:
+                cand_ids_act = torch.empty((n_act, 0), dtype=torch.long, device=logits.device)
+                cand_logps_act = torch.empty((n_act, 0), dtype=torch.float32, device=logits.device)
+            max_k = max(max_k, int(cand_ids_act.shape[1]))
+            datum_records.append(
+                (i, logits_chunk.shape[0], mask, adv, active_idx, n_act, cand_ids_act, cand_logps_act)
+            )
+            if n_act > 0:
+                packed_hidden_parts.append(logits_chunk.index_select(0, active_idx))
+                tokens_on_dev = tokens_chunk if tokens_chunk.device == logits.device else tokens_chunk.to(logits.device)
+                ids_act = torch.cat(
+                    (tokens_on_dev.index_select(0, active_idx).to(torch.long).unsqueeze(-1), cand_ids_act), dim=-1
+                )
+                packed_ids_parts.append(ids_act)
+
+        if packed_hidden_parts:
+            padded_ids_parts = []
+            for ids_act in packed_ids_parts:
+                k_act = ids_act.shape[1] - 1
+                if k_act < max_k:
+                    pad = torch.full((ids_act.shape[0], max_k - k_act), -1, dtype=torch.long, device=logits.device)
+                    ids_act = torch.cat((ids_act, pad), dim=-1)
+                padded_ids_parts.append(ids_act)
+            packed_hidden = torch.cat(packed_hidden_parts, dim=0)
+            packed_ids = torch.cat(padded_ids_parts, dim=0)
+        else:
+            packed_hidden = logits.reshape(-1, logits.shape[-1])[:0]
+            packed_ids = torch.empty((0, 1 + max_k), dtype=torch.long, device=logits.device)
+
+        packed_selected = fused_lm_head.selected_logprobs(
+            packed_hidden,
+            packed_ids,
+            tp_group=tp_group,
+            vocab_size=vocab_size,
+            temperature=temperature,
+            chunk_size=fused_lm_head.chunk_size(),
+        )
+        zero_anchor = packed_selected.sum() * 0.0
+
+        offset = 0
+        for i, resp_len, mask, adv, active_idx, n_act, cand_ids_act, cand_logps_act in datum_records:
+            sel_i = packed_selected[offset : offset + n_act]
+            offset += n_act
+            train_lp_act = sel_i[:, 0]
+            k_i = cand_ids_act.shape[1]
+            train_head_lp_act = sel_i[:, 1 : 1 + k_i]
+
+            train_lp_full = torch.zeros((resp_len,), dtype=torch.float32, device=logits.device)
+            if n_act > 0:
+                train_lp_full.index_copy_(0, active_idx, train_lp_act.detach())
+            log_probs.append(train_lp_full)
+
+            if n_act == 0:
+                z = torch.zeros((), dtype=torch.float32, device=logits.device)
+                per_datum_losses.append(zero_anchor if i == 0 else z)
+                per_datum_metrics.append(
+                    {
+                        "sc_active_tokens": z,
+                        "sc_head_mass": z,
+                        "sc_train_head_mass": z,
+                        "sc_correction": z,
+                        "sc_tail_ratio": z,
+                        "sc_is_weight": z,
+                        "sc_is_clipped_frac": z,
+                        "sc_is_masked_frac": z,
+                        "sc_missing_topk_frac": z,
+                        "train_rollout_logprob_abs_diff": z,
+                        "train_rollout_kl": z,
+                    }
+                )
+                continue
+
+            mask_act = mask.index_select(0, active_idx)
+            rollout_lp_act = _as_tensor_like(batch["rollout_log_probs"][i], train_lp_act).detach().index_select(0, active_idx)
+            adv_act = adv.index_select(0, active_idx)
+            head_mask_act = cand_ids_act >= 0
+
+            token_loss, sc_metrics = score_centering_loss(
+                ScoreCenteringInputs(
+                    train_log_probs=train_lp_act,
+                    train_head_log_probs=train_head_lp_act,
+                    rollout_log_probs=rollout_lp_act,
+                    rollout_head_log_probs=cand_logps_act,
+                    head_mask=head_mask_act,
+                    advantages=adv_act,
+                    mode=mode,
+                    tis_clip=tis_clip,
+                    mis_low=mis_low,
+                    mis_high=mis_high,
+                )
+            )
+            per_datum_losses.append((token_loss * mask_act).sum())
+
+            has_candidates = head_mask_act.any(dim=-1)
+            scored = (adv_act != 0) | has_candidates
+            scored_f = scored.float()
+            train_lp_det = train_lp_act.detach()
+            rollout_train_kl = compute_approx_kl(rollout_lp_act, train_lp_det, kl_loss_type="low_var_kl")
+            rollout_train_kl = torch.where(
+                scored,
+                torch.nan_to_num(rollout_train_kl, nan=0.0, posinf=0.0, neginf=0.0),
+                0.0,
+            )
+            is_clipped = (sc_metrics.importance_weight >= (tis_clip - 1e-6)) & scored if mode == "tis" else torch.zeros_like(scored)
+            is_masked = (sc_metrics.importance_weight == 0.0) & scored if mode == "mis" else torch.zeros_like(scored)
+            per_datum_metrics.append(
+                {
+                    "sc_active_tokens": scored_f.sum(),
+                    "sc_head_mass": (sc_metrics.rollout_head_mass * scored_f).sum(),
+                    "sc_train_head_mass": (sc_metrics.train_head_mass * scored_f).sum(),
+                    "sc_correction": (sc_metrics.correction * scored_f).sum(),
+                    "sc_tail_ratio": (sc_metrics.tail_ratio * scored_f).sum(),
+                    "sc_is_weight": (sc_metrics.importance_weight * scored_f).sum(),
+                    "sc_is_clipped_frac": is_clipped.float().sum(),
+                    "sc_is_masked_frac": is_masked.float().sum(),
+                    "sc_missing_topk_frac": ((~has_candidates) & scored).float().sum(),
+                    "train_rollout_logprob_abs_diff": ((train_lp_det - rollout_lp_act).abs() * scored_f).sum(),
+                    "train_rollout_kl": rollout_train_kl.sum(),
+                }
+            )
+
+        return _sum_loss_and_outputs(
+            args, batch, logits, log_probs, per_datum_losses, per_datum_metrics=per_datum_metrics
+        )
+
     for i, (logits_chunk, tokens_chunk, response_indices) in enumerate(chunks):
         if topk_ids_list is not None and topk_logps_list is not None and topk_ids_list[i] is not None:
             positions = torch.as_tensor(list(response_indices), dtype=torch.long)

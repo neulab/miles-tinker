@@ -79,7 +79,8 @@ class TinkerConfig(BaseConfig):
         Arg(
             choices=["auto", "full", "incremental"],
             help=(
-                "R3 capture: auto returns full routing for retract-mode engines and incremental routing otherwise."
+                "R3 capture: auto uses weight-version-gated incremental routing (fresh full capture after each "
+                "base weight push, incremental within an epoch); full always transfers every prefix row."
             ),
         ),
     ] = "auto"

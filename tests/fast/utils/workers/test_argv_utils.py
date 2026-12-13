@@ -110,6 +110,9 @@ class TestConfigToArgv:
             timeout=None,
             health_check_interval=10.0,
             health_check_failure_threshold=3,
+            prefix_routing=True,
+            balance_abs_threshold=6,
+            balance_rel_threshold=1.2,
         )
         assert parse_config_argv(MilesRouterConfig, config_to_argv(router_config)) == router_config
 

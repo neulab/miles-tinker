@@ -53,6 +53,7 @@ import contextlib
 import contextvars
 import logging
 import math
+import os
 from argparse import Namespace
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -518,6 +519,365 @@ class _VocabParallelFusedLinearSelectedLogprobs(torch.autograd.Function):
         return hidden_grad, _finish_weight_grad(ctx, weight_grad), None, None, None, None, None, None
 
 
+_TRITON_SELECTED_KERNELS = None
+
+
+def _get_triton_selected_kernels():
+    global _TRITON_SELECTED_KERNELS
+    if _TRITON_SELECTED_KERNELS is not None:
+        return _TRITON_SELECTED_KERNELS
+    try:
+        import triton
+        import triton.language as tl
+    except Exception:
+        _TRITON_SELECTED_KERNELS = False
+        return False
+
+    @triton.jit
+    def _tanh_fp32(x):
+        ax = tl.abs(x)
+        e2 = tl.exp(-2.0 * ax)
+        res = (1.0 - e2) / (1.0 + e2)
+        return tl.where(x >= 0.0, res, -res)
+
+    @triton.jit
+    def _fwd_kernel(
+        logits_ptr,
+        token_ids_ptr,
+        out_lp_ptr,
+        out_lse_ptr,
+        stride_lr,
+        stride_ir,
+        stride_or,
+        V_REAL: tl.constexpr,
+        M: tl.constexpr,
+        multiplier,
+        softcap,
+        inv_temp,
+        HAS_MULT: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        HAS_TEMP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        row_logits_ptr = logits_ptr + row * stride_lr
+
+        m_i = -float("inf")
+        d_i = 0.0
+        for v_start in range(0, V_REAL, BLOCK_V):
+            offs = v_start + tl.arange(0, BLOCK_V)
+            mask = offs < V_REAL
+            x = tl.load(row_logits_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            if HAS_MULT:
+                x = x * multiplier
+            if HAS_SOFTCAP:
+                x = softcap * _tanh_fp32(x / softcap)
+            if HAS_TEMP:
+                x = x * inv_temp
+            x = tl.where(mask, x, -float("inf"))
+            m_blk = tl.max(x, axis=0)
+            m_new = tl.maximum(m_i, m_blk)
+            d_i = d_i * tl.exp(m_i - m_new) + tl.sum(tl.exp(x - m_new), axis=0)
+            m_i = m_new
+
+        lse = m_i + tl.log(d_i)
+        tl.store(out_lse_ptr + row, lse)
+
+        m_offs = tl.arange(0, BLOCK_M)
+        m_mask = m_offs < M
+        tids = tl.load(token_ids_ptr + row * stride_ir + m_offs, mask=m_mask, other=-1)
+        valid = m_mask & (tids >= 0) & (tids < V_REAL)
+        safe_tids = tl.where(valid, tids, 0)
+        xj = tl.load(row_logits_ptr + safe_tids, mask=valid, other=0.0).to(tl.float32)
+        if HAS_MULT:
+            xj = xj * multiplier
+        if HAS_SOFTCAP:
+            xj = softcap * _tanh_fp32(xj / softcap)
+        if HAS_TEMP:
+            xj = xj * inv_temp
+        lp = tl.where(valid, xj - lse, 0.0)
+        tl.store(out_lp_ptr + row * stride_or + m_offs, lp, mask=m_mask)
+
+    @triton.jit
+    def _bwd_2d_kernel(
+        logits_ptr,
+        lse_ptr,
+        grad_sum_ptr,
+        out_dlogits_ptr,
+        stride_lr,
+        stride_dr,
+        V_LOCAL: tl.constexpr,
+        V_REAL: tl.constexpr,
+        multiplier,
+        softcap,
+        inv_temp,
+        HAS_MULT: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        HAS_TEMP: tl.constexpr,
+        OUT_BF16: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        v_blk = tl.program_id(1)
+        offs = v_blk * BLOCK_V + tl.arange(0, BLOCK_V)
+        in_local = offs < V_LOCAL
+        in_real = offs < V_REAL
+
+        x = tl.load(logits_ptr + row * stride_lr + offs, mask=in_real, other=0.0).to(tl.float32)
+        lse = tl.load(lse_ptr + row).to(tl.float32)
+        gsum = tl.load(grad_sum_ptr + row).to(tl.float32)
+
+        if HAS_MULT:
+            x = x * multiplier
+        if HAS_SOFTCAP:
+            t = _tanh_fp32(x / softcap)
+            slope = (1.0 - t * t) * multiplier
+            s = softcap * t
+        else:
+            slope = multiplier
+            s = x
+        if HAS_TEMP:
+            s = s * inv_temp
+
+        p = tl.exp(s - lse)
+        dl = tl.where(in_real, (-gsum * p) * inv_temp * slope, 0.0)
+        out_val = dl.to(tl.bfloat16) if OUT_BF16 else dl.to(tl.float16)
+        tl.store(out_dlogits_ptr + row * stride_dr + offs, out_val, mask=in_local)
+
+    @triton.jit
+    def _bwd_scatter_kernel(
+        logits_ptr,
+        lse_ptr,
+        grad_sum_ptr,
+        token_ids_ptr,
+        grad_out_ptr,
+        out_dlogits_ptr,
+        stride_lr,
+        stride_ir,
+        stride_gr,
+        stride_dr,
+        V_REAL: tl.constexpr,
+        M: tl.constexpr,
+        multiplier,
+        softcap,
+        inv_temp,
+        HAS_MULT: tl.constexpr,
+        HAS_SOFTCAP: tl.constexpr,
+        HAS_TEMP: tl.constexpr,
+        OUT_BF16: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        m_offs = tl.arange(0, BLOCK_M)
+        m_mask = m_offs < M
+        tids = tl.load(token_ids_ptr + row * stride_ir + m_offs, mask=m_mask, other=-1)
+        grads = tl.load(grad_out_ptr + row * stride_gr + m_offs, mask=m_mask, other=0.0).to(tl.float32)
+        valid = m_mask & (tids >= 0) & (tids < V_REAL)
+        grads = tl.where(valid, grads, 0.0)
+
+        eq = (tids[:, None] == tids[None, :]) & valid[:, None] & valid[None, :]
+        total_grad = tl.sum(tl.where(eq, grads[None, :], 0.0), axis=1)
+
+        lse = tl.load(lse_ptr + row).to(tl.float32)
+        gsum = tl.load(grad_sum_ptr + row).to(tl.float32)
+
+        safe_tids = tl.where(valid, tids, 0)
+        x = tl.load(logits_ptr + row * stride_lr + safe_tids, mask=valid, other=0.0).to(tl.float32)
+        if HAS_MULT:
+            x = x * multiplier
+        if HAS_SOFTCAP:
+            t = _tanh_fp32(x / softcap)
+            slope = (1.0 - t * t) * multiplier
+            s = softcap * t
+        else:
+            slope = multiplier
+            s = x
+        if HAS_TEMP:
+            s = s * inv_temp
+
+        p = tl.exp(s - lse)
+        dl = (-gsum * p + total_grad) * inv_temp * slope
+        out_val = dl.to(tl.bfloat16) if OUT_BF16 else dl.to(tl.float16)
+        tl.store(out_dlogits_ptr + row * stride_dr + safe_tids, out_val, mask=valid)
+
+    _TRITON_SELECTED_KERNELS = (triton, _fwd_kernel, _bwd_2d_kernel, _bwd_scatter_kernel)
+    return _TRITON_SELECTED_KERNELS
+
+
+def _use_triton_selected_logprobs(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    token_ids: torch.Tensor,
+    tp_group: Any | None,
+) -> bool:
+    if os.environ.get("MILES_FUSED_LM_HEAD_TRITON", "1") == "0":
+        return False
+    if not hidden_states.is_cuda or weight.dtype not in _LOW_PRECISION:
+        return False
+    tp_size, _ = _tp_world_size_and_rank(tp_group)
+    if tp_size != 1:
+        return False
+    if token_ids.shape[1] == 0 or token_ids.shape[1] > 128:
+        return False
+    return bool(_get_triton_selected_kernels())
+
+
+class _TritonFusedLinearSelectedLogprobs(torch.autograd.Function):
+    """Single-rank fused Triton chunked selected log-probs saving only scalar ``lse [R]`` for backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        token_ids: torch.Tensor,
+        temperature: float,
+        vocab_size: int,
+        chunk_size: int,
+        transform: LogitTransform,
+    ) -> torch.Tensor:
+        triton, fwd_kernel, _, _ = _get_triton_selected_kernels()
+        num_rows = hidden_states.shape[0]
+        num_cands = token_ids.shape[1]
+        out_lp = torch.empty((num_rows, num_cands), dtype=torch.float32, device=hidden_states.device)
+        out_lse = torch.empty((num_rows,), dtype=torch.float32, device=hidden_states.device)
+
+        block_m = triton.next_power_of_2(max(num_cands, 16))
+        mult = float(transform.multiplier)
+        cap = float(transform.softcap) if transform.softcap is not None else 1.0
+        inv_temp = 1.0 / float(temperature)
+        has_mult = mult != 1.0
+        has_cap = transform.softcap is not None
+        has_temp = temperature != 1.0
+        weight_t = weight.t()
+
+        for start in range(0, num_rows, chunk_size):
+            stop = min(start + chunk_size, num_rows)
+            c = stop - start
+            h_chunk = _lm_head_compute_input(hidden_states[start:stop], weight)
+            logits = _mm_fp32(h_chunk, weight_t)
+            ids_chunk = token_ids[start:stop].contiguous()
+            fwd_kernel[(c,)](
+                logits,
+                ids_chunk,
+                out_lp[start:stop],
+                out_lse[start:stop],
+                logits.stride(0),
+                ids_chunk.stride(0),
+                out_lp.stride(0),
+                V_REAL=vocab_size,
+                M=num_cands,
+                multiplier=mult,
+                softcap=cap,
+                inv_temp=inv_temp,
+                HAS_MULT=has_mult,
+                HAS_SOFTCAP=has_cap,
+                HAS_TEMP=has_temp,
+                BLOCK_V=4096,
+                BLOCK_M=block_m,
+                num_warps=8,
+            )
+
+        ctx.save_for_backward(hidden_states, weight, token_ids, out_lse)
+        ctx.weight_param = weight
+        ctx.main_grad = _ddp_main_grad(weight)
+        ctx.temperature = float(temperature)
+        ctx.vocab_size = int(vocab_size)
+        ctx.chunk_size = int(chunk_size)
+        ctx.transform = transform
+        return out_lp
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[Any, ...]:
+        triton, _, bwd_2d_kernel, bwd_scatter_kernel = _get_triton_selected_kernels()
+        hidden_states, weight, token_ids, lse = ctx.saved_tensors
+        num_rows = hidden_states.shape[0]
+        local_vocab = weight.shape[0]
+        num_cands = token_ids.shape[1]
+
+        grad_out = grad_output.float().contiguous()
+        valid_mask = (token_ids >= 0) & (token_ids < ctx.vocab_size)
+        grad_sum = grad_out.masked_fill(~valid_mask, 0.0).sum(dim=-1).contiguous()
+
+        hidden_grad = torch.empty_like(hidden_states) if ctx.needs_input_grad[0] else None
+        weight_grad = torch.zeros_like(weight, dtype=torch.float32) if ctx.needs_input_grad[1] else None
+
+        block_m = triton.next_power_of_2(max(num_cands, 16))
+        mult = float(ctx.transform.multiplier)
+        cap = float(ctx.transform.softcap) if ctx.transform.softcap is not None else 1.0
+        inv_temp = 1.0 / float(ctx.temperature)
+        has_mult = mult != 1.0
+        has_cap = ctx.transform.softcap is not None
+        has_temp = ctx.temperature != 1.0
+        out_bf16 = weight.dtype == torch.bfloat16
+        weight_t = weight.t()
+        block_v = 2048
+        num_v_blks = triton.cdiv(local_vocab, block_v)
+
+        for start in range(0, num_rows, ctx.chunk_size):
+            stop = min(start + ctx.chunk_size, num_rows)
+            c = stop - start
+            hidden_chunk = hidden_states[start:stop]
+            compute_hidden_chunk = _lm_head_compute_input(hidden_chunk, weight)
+            logits = _mm_fp32(compute_hidden_chunk, weight_t)
+            dlogits = torch.empty((c, local_vocab), dtype=weight.dtype, device=hidden_states.device)
+            ids_chunk = token_ids[start:stop].contiguous()
+            g_chunk = grad_out[start:stop]
+
+            bwd_2d_kernel[(c, num_v_blks)](
+                logits,
+                lse[start:stop],
+                grad_sum[start:stop],
+                dlogits,
+                logits.stride(0),
+                dlogits.stride(0),
+                V_LOCAL=local_vocab,
+                V_REAL=ctx.vocab_size,
+                multiplier=mult,
+                softcap=cap,
+                inv_temp=inv_temp,
+                HAS_MULT=has_mult,
+                HAS_SOFTCAP=has_cap,
+                HAS_TEMP=has_temp,
+                OUT_BF16=out_bf16,
+                BLOCK_V=block_v,
+                num_warps=8,
+            )
+            bwd_scatter_kernel[(c,)](
+                logits,
+                lse[start:stop],
+                grad_sum[start:stop],
+                ids_chunk,
+                g_chunk,
+                dlogits,
+                logits.stride(0),
+                ids_chunk.stride(0),
+                g_chunk.stride(0),
+                dlogits.stride(0),
+                V_REAL=ctx.vocab_size,
+                M=num_cands,
+                multiplier=mult,
+                softcap=cap,
+                inv_temp=inv_temp,
+                HAS_MULT=has_mult,
+                HAS_SOFTCAP=has_cap,
+                HAS_TEMP=has_temp,
+                OUT_BF16=out_bf16,
+                BLOCK_M=block_m,
+                num_warps=4,
+            )
+            del logits
+
+            if hidden_grad is not None:
+                hidden_grad[start:stop] = _mm_fp32(dlogits, weight).to(hidden_chunk.dtype)
+            if weight_grad is not None:
+                weight_grad.add_(_mm_fp32(dlogits.t(), compute_hidden_chunk))
+            del dlogits
+
+        return hidden_grad, _finish_weight_grad(ctx, weight_grad), None, None, None, None, None
+
+
 def vocab_parallel_fused_linear_selected_logprobs(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -547,11 +907,21 @@ def vocab_parallel_fused_linear_selected_logprobs(
     resolved_vocab_size = full_vocab if vocab_size is None else int(vocab_size)
     if not 0 < resolved_vocab_size <= full_vocab:
         raise ValueError(f"vocab_size={resolved_vocab_size} outside (0, {full_vocab}]")
-    if ((token_ids < -1) | (token_ids >= resolved_vocab_size)).any():
+    if not hidden_states.is_cuda and ((token_ids < -1) | (token_ids >= resolved_vocab_size)).any():
         raise ValueError(f"token_ids outside [-1, {resolved_vocab_size})")
     if hidden_states.shape[0] == 0:
         return (hidden_states.sum(dim=-1, keepdim=True, dtype=torch.float32) + weight[:0].sum(dtype=torch.float32)).expand_as(
             token_ids
+        )
+    if _use_triton_selected_logprobs(hidden_states, weight, token_ids, tp_group):
+        return _TritonFusedLinearSelectedLogprobs.apply(
+            hidden_states,
+            weight,
+            token_ids,
+            float(temperature),
+            resolved_vocab_size,
+            int(chunk_size),
+            transform,
         )
     return _VocabParallelFusedLinearSelectedLogprobs.apply(
         hidden_states,

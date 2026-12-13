@@ -361,3 +361,70 @@ def test_entries_without_a_backward_pop_live_until_clear_all(cpu_device):
 
     assert replay.top_indices_list == []
     assert (replay.forward_index, replay.backward_index) == (0, 0)
+
+
+def test_uncovered_sentinel_matches_routing_cache():
+    from miles.tinker.routing_cache import UNCOVERED
+
+    assert replay_base.LIVE_ROUTER_SENTINEL == UNCOVERED
+
+
+def test_routing_replay_routes_uncovered_rows_through_live_router_fullgraph():
+    """Uncovered (-2) rows route through old_topk_fn; padding (-1) rows stride; valid rows replay."""
+    scores = torch.tensor(
+        [
+            [0.1, 5.0, 0.2, 4.0, 0.3],  # uncovered -> live top-2 = [1, 3]
+            [0.1, 0.2, 0.3, 0.4, 0.5],  # padding   -> strided [0, 1]
+            [9.0, 8.0, 0.0, 0.0, 0.0],  # valid     -> replayed [2, 4]
+            [0.0, 0.0, 7.0, 0.0, 6.0],  # uncovered -> live top-2 = [2, 4]
+        ],
+        dtype=torch.float32,
+    )
+    replayed = torch.tensor(
+        [
+            [replay_base.LIVE_ROUTER_SENTINEL, replay_base.LIVE_ROUTER_SENTINEL],
+            [-1, -1],
+            [2, 4],
+            [replay_base.LIVE_ROUTER_SENTINEL, replay_base.LIVE_ROUTER_SENTINEL],
+        ],
+        dtype=torch.int32,
+    )
+    manager = _make_routing_replay_manager(replayed)
+    topk_fn = torch.compile(manager.get_topk_fn(_topk, return_probs=False), backend="eager", fullgraph=True)
+
+    out = topk_fn(scores, 2)
+    expected = torch.tensor([[1, 3], [0, 1], [2, 4], [2, 4]], dtype=torch.int32)
+    torch.testing.assert_close(out, expected)
+
+
+def test_routing_replay_live_fallback_with_return_probs():
+    scores = torch.tensor(
+        [
+            [0.1, 5.0, 0.2, 4.0, 0.3],  # uncovered -> live top-2 = [1, 3]
+            [9.0, 8.0, 0.5, 0.1, 0.2],  # valid     -> replayed [2, 4]
+        ],
+        dtype=torch.float32,
+    )
+    replayed = torch.tensor(
+        [
+            [replay_base.LIVE_ROUTER_SENTINEL, replay_base.LIVE_ROUTER_SENTINEL],
+            [2, 4],
+        ],
+        dtype=torch.int64,
+    )
+    manager = _make_routing_replay_manager(replayed)
+    topk_fn = manager.get_topk_fn(lambda s, k: torch.topk(s, k, dim=-1), return_probs=True)
+
+    probs, indices = topk_fn(scores, 2)
+    torch.testing.assert_close(indices, torch.tensor([[1, 3], [2, 4]], dtype=torch.int64))
+    torch.testing.assert_close(probs, torch.tensor([[5.0, 4.0], [0.5, 0.2]], dtype=torch.float32))
+
+
+def test_check_replay_indices_ignores_uncovered_rows():
+    manager = RoutingReplayManager()
+    orig = torch.tensor([[1, 3], [0, 2]], dtype=torch.int32)
+    replay = torch.tensor(
+        [[replay_base.LIVE_ROUTER_SENTINEL, replay_base.LIVE_ROUTER_SENTINEL], [0, 2]],
+        dtype=torch.int32,
+    )
+    manager.check_replay_indices(orig, replay)
