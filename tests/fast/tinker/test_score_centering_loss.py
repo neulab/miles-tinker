@@ -173,6 +173,33 @@ def test_score_centering_loss_matches_reference_forward_and_backward(is_mode):
     assert "sc_is_weight:mean" in agg
 
 
+def test_fused_score_centering_keeps_zero_gradients_connected_for_padding_only_rank():
+    # A partial final unit can give an entire data-parallel replica only one filler.
+    args = SimpleNamespace(qkv_format="thd", train_backend="megatron", true_on_policy_mode=False, allgather_cp=False)
+    batch = {
+        "unconcat_tokens": [torch.tensor([0, 0])],
+        "total_lengths": [2],
+        "response_lengths": [1],
+        "target_tokens": [torch.tensor([0])],
+        "loss_masks": [torch.zeros(1)],
+        "advantages": [torch.zeros(1)],
+        "rollout_log_probs": [torch.zeros(1)],
+        "rollout_topk_token_ids": [torch.full((1, 2), -1)],
+        "rollout_topk_log_probs": [torch.full((1, 2), -torch.inf)],
+        "sample_indices": [1],
+        "loss_fn_config": {"score_centering_is": "tis", "tis_clip": 5.0},
+    }
+    hidden = torch.randn(1, 2, 8, requires_grad=True)
+    head = torch.nn.Linear(8, 16, bias=False)
+    state = fused_lm_head.HeadState(head, head.forward, tp_group=None, active_weight=head.weight)
+    with fused_lm_head.activate(state):
+        loss, _ = score_centering_loss_function(args, batch, hidden, sum_of_sample_mean=sum)
+        loss.backward()
+    assert loss.item() == 0.0
+    assert torch.equal(hidden.grad, torch.zeros_like(hidden))
+    assert torch.equal(head.weight.grad, torch.zeros_like(head.weight))
+
+
 def test_fused_lm_head_selected_logprobs_matches_dense_forward_and_backward():
     torch.manual_seed(13)
     T, H, V_real, V_padded, K = 11, 16, 29, 32, 5

@@ -43,9 +43,15 @@ Code: `miles/backends/megatron_utils/full/executor.py` (P2),
 - `optim_step` applies the request's `AdamParams` (lr, betas, eps, weight decay,
   `grad_clip_norm`, 0 = no clip) and returns the metrics dict of the contract.
   A non-finite gradient norm vetoes the step (grads zeroed, `skipped: 1`).
-- Units are padded to a multiple of `dp_size` with dummy rows (2 tokens,
-  target_len 1, zero weights) whose outputs are stripped, so an SDK chunk of
-  any size trains; `adapter_slots` is omitted from the train data.
+- The gateway pads each unit to a multiple of `dp_size` and drops the
+  zero-loss fillers from the response. Megatron full fine-tuning with packed
+  THD sequences, CP=1 and routing replay off uses two tokens and one masked
+  target per filler. Other configurations retain full-length masked copies.
+  The gateway logs `compact_dp_padding` on startup. The `tinker perf` record
+  reports filler counts in `num_dp_padding_datums` and `num_dp_padding_tokens`
+  separately from the real `num_datums` and `num_tokens` when the trainer
+  reports window totals. These counts exclude any tensor alignment padding.
+  Full fine-tuning omits `adapter_slots` from the training data.
 
 ## Latest-only sampler (the documented deviation)
 
