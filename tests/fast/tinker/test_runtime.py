@@ -1,5 +1,7 @@
 """Runtime translation preserves datum order, sampling parameters, and token logprobs."""
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
 import torch
@@ -212,6 +214,37 @@ async def test_forward_backward_pads_the_batch_and_drops_padding_outputs():
     assert len(outputs) == 1, "padding outputs are dropped"
 
 
+async def test_compact_padding_only_counts_real_rows_and_keeps_targets_aligned():
+    seen = {}
+
+    async def train(method, batch_id, train_data):
+        seen.update(train_data)
+        per_datum = [
+            {"sample_index": i, "loss": 0.0, "logprobs": torch.zeros(length)}
+            for i, length in enumerate(train_data["response_lengths"])
+        ]
+        return [{"per_datum": per_datum}]
+
+    async def step(adam_params_by_slot):
+        return [{0: {"num_datums": len(seen["tokens"]), "num_tokens": sum(seen["total_lengths"])}}]
+
+    backend = MilesBackend(
+        SimpleNamespace(optim_step=step), "http://router", dp_size=4, train_mode="full", compact_dp_padding=True
+    )
+    backend._call_trainer = train
+    datum = _datum([1, 2, 3, 4], weights=[0.0, 1.0, 1.0])
+    outputs = await backend.forward_backward(1, [(0, datum)], "cross_entropy", {})
+    assert len(outputs) == 1
+    assert seen["tokens"] == [datum["tokens"], [0, 0], [0, 0], [0, 0]]
+    assert seen["target_tokens"] == [datum["target_tokens"], [0], [0], [0]]
+    assert seen["loss_masks"] == [[1, 1, 1], [0], [0], [0]]
+    assert seen["loss_weights"] == [datum["weights"], [0.0], [0.0], [0.0]]
+    assert "padding" not in datum
+    metrics = (await backend.optim_step({0: {}}))[0]
+    assert metrics["num_tokens"] == 4 and metrics["num_datums"] == 1
+    assert metrics["num_dp_padding_tokens"] == 6 and metrics["num_dp_padding_datums"] == 3
+
+
 def test_an_actor_error_verdict_survives_runtime_translation():
     failure = {"error": "bad shard"}
     assert _slot_failure([None, failure]) is failure
@@ -278,7 +311,6 @@ async def test_in_flight_generate_posts_are_capped(monkeypatch):
 
 async def test_optim_step_logs_each_slot_window_to_perf_jsonl(tmp_path):
     import json
-    from types import SimpleNamespace
 
     perf_log = tmp_path / "ckpt" / "perf.jsonl"
     window_perf = {"actor_train_mfu": 0.2, "num_tokens": 999, "num_datums": 9, "num_units": 9}
@@ -318,7 +350,6 @@ def test_full_fine_tuning_batches_carry_no_adapter_slots():
 
 async def test_a_full_mode_sampler_save_pushes_the_base_weights(tmp_path):
     import json
-    from types import SimpleNamespace
 
     from miles.tinker.core.utils import FULL_CHECKPOINT_META_FILENAME
 
@@ -358,8 +389,6 @@ async def test_a_full_mode_sampler_save_pushes_the_base_weights(tmp_path):
 
 
 async def test_a_failed_full_mode_push_aborts_the_weight_update(tmp_path):
-    from types import SimpleNamespace
-
     calls = []
 
     class Controller:
