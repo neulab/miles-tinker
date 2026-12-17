@@ -55,13 +55,21 @@ PREFIX_HIT_LOG_LIMIT = 8
 ROUTING_WINDOW_KEYS = ("routing_covered_datums", "routing_uncovered_datums", "routing_uncovered_rows")
 
 
-def _pad_to_dp_multiple(slot_datums: list, dp_size: int) -> list:
+def _pad_to_dp_multiple(slot_datums: list, dp_size: int, *, compact: bool = False) -> list:
     """Equalize DP shares with zero-mask datums; their outputs are dropped after the loss pass."""
     remainder = len(slot_datums) % dp_size
     if remainder == 0:
         return slot_datums
     slot, datum = slot_datums[-1]
-    filler = dict(datum) | {"padding": True}
+    if compact:
+        # A packed sequence needs one input and one target. Masking a full-length
+        # copy suppresses its gradient but still runs the transformer over it.
+        filler = {"tokens": [0, 0], "target_tokens": [0], "target_len": 1, "padding": True}
+        for key in DATUM_TO_BATCH_KEYS:
+            if key in datum:
+                filler[key] = [0.0]
+    else:
+        filler = dict(datum) | {"padding": True}
     return slot_datums + [(slot, filler)] * (dp_size - remainder)
 
 
@@ -227,6 +235,7 @@ class MilesBackend:
         full_routing_capture: bool = False,
         topk_cache: TopkCache | None = None,
         deterministic_inference: bool = False,
+        compact_dp_padding: bool = False,
     ) -> None:
         self.trainer = trainer
         self.train_mode = train_mode
@@ -235,6 +244,7 @@ class MilesBackend:
         self.router_url = router_url
         self.lora_layout = lora_layout
         self.dp_size = dp_size
+        self.compact_dp_padding = compact_dp_padding
         self.context_len = context_len  # engine context; generations are clamped to fit it
         # bounds in-flight /generate posts across every sampling request
         self._generate_slots = asyncio.Semaphore(max_concurrent_samples)
@@ -331,7 +341,8 @@ class MilesBackend:
         if not need_routing and not need_topk:
             return (
                 _build_train_data(
-                    _pad_to_dp_multiple(slot_datums, self.dp_size), with_adapter_slots=self.train_mode != "full"
+                    _pad_to_dp_multiple(slot_datums, self.dp_size, compact=self.compact_dp_padding),
+                    with_adapter_slots=self.train_mode != "full",
                 ),
                 None,
             )
@@ -346,7 +357,7 @@ class MilesBackend:
     def _materialize_batch(
         self, slot_datums: list, need_routing: bool, need_topk: bool
     ) -> tuple[dict, list[bool]]:
-        padded = _pad_to_dp_multiple(slot_datums, self.dp_size)
+        padded = _pad_to_dp_multiple(slot_datums, self.dp_size, compact=self.compact_dp_padding)
         covered: list[bool] = []
         routing_fn = None
         if need_routing:
@@ -415,6 +426,11 @@ class MilesBackend:
         for slot, metrics in worker_results[0].items():
             # the trainer counts padded rows; the gateway knows each slot's exact window
             counts = self._window_counts.pop(slot, _empty_window(self.routing is not None))
+            # Only full training has a single slot, so its padded and unpadded
+            # window totals can be compared without attributing work across slots.
+            if self.train_mode == "full" and "num_datums" in metrics and "num_tokens" in metrics:
+                counts["num_dp_padding_datums"] = metrics["num_datums"] - counts["num_datums"]
+                counts["num_dp_padding_tokens"] = metrics["num_tokens"] - counts["num_tokens"]
             metrics_by_slot[slot] = (
                 metrics if "error" in metrics else {**extra_cache_metrics, **metrics, **counts}
             )

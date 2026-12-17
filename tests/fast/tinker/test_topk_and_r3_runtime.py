@@ -7,6 +7,7 @@ import pybase64
 import pytest
 import torch
 
+from miles.backends.megatron_utils.tinker_mtp import target_mask
 from miles.tinker.core.types import UserInputError
 from miles.tinker.routing_cache import UNCOVERED, RoutingCache
 from miles.tinker.runtime import ROUTING_POLICY_NATURAL, ROUTING_POLICY_STRICT, MilesBackend
@@ -532,3 +533,37 @@ async def test_incremental_routing_resets_prefix_reuse_on_weight_push_and_separa
     assert covered2 == [True, True]
     np.testing.assert_array_equal(train_data2["rollout_routed_experts"][0], r1)
     np.testing.assert_array_equal(train_data2["rollout_routed_experts"][1], np.concatenate([r2_full, r3_delta]))
+
+
+async def test_compact_dp_padding_excludes_filler_from_score_centering_and_mtp():
+    cache = TopkCache(topk=2)
+    ids = np.array([[3, 8], [4, 9]], dtype=np.int32)
+    logps = np.array([[-0.1, -2.0], [-0.2, -2.1]], dtype=np.float32)
+    cache.record("alice", [1, 2], [3, 4], ids, logps)
+    backend = MilesBackend(
+        None, "http://router", dp_size=2, train_mode="full", compact_dp_padding=True, topk_cache=cache
+    )
+    datum = {
+        "tenant": "alice",
+        "tokens": [1, 2, 3, 4],
+        "target_tokens": [2, 3, 4],
+        "target_len": 3,
+        "advantages": [0.0, 1.0, 1.0],
+        "sampling_logprobs": [0.0, -0.1, -0.2],
+    }
+    batch, _ = await backend._prepare_train_data([(0, datum)], "score_centering")
+    assert batch["total_lengths"] == [4, 2]
+    assert batch["response_lengths"] == [3, 1]
+    assert batch["advantages"] == [datum["advantages"], [0.0]]
+    assert batch["rollout_log_probs"] == [datum["sampling_logprobs"], [0.0]]
+    real_ids, pad_ids = batch["rollout_topk_token_ids"]
+    real_logps, pad_logps = batch["rollout_topk_log_probs"]
+    np.testing.assert_array_equal(real_ids[1:], ids)
+    np.testing.assert_array_equal(real_logps[1:], logps)
+    assert pad_ids.shape == pad_logps.shape == (1, 2)
+    assert (pad_ids == -1).all() and np.isneginf(pad_logps).all()
+    assert cache.stats()["misses"] == 0
+
+    batch["loss_masks"] = [torch.tensor(mask) for mask in batch["loss_masks"]]
+    batch["input_loss_masks"] = torch.ones(1, 8)
+    assert target_mask(batch, qkv_format="thd").tolist() == [[0, 1, 1, 0, 0, 0, 0, 0]]

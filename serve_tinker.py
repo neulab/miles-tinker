@@ -201,6 +201,13 @@ async def serve(args, *, disposer: Disposer):
         router_url,
         lora_layout,
         dp_size=dp_size,
+        compact_dp_padding=(
+            full
+            and args.train_backend == "megatron"
+            and args.qkv_format == "thd"
+            and args.raw_megatron.base_args["context_parallel_size"] == 1
+            and routing_cache is None
+        ),
         context_len=engine_context_length,
         max_concurrent_samples=args.tinker_max_concurrent_samples,
         perf_log_path=f"{checkpoint_root}/perf.jsonl",
@@ -229,6 +236,7 @@ async def serve(args, *, disposer: Disposer):
         gc.collect()
         gc.freeze()
         gc.set_threshold(50_000, 20, 20)
+    logger.info("tinker dp_size=%d compact_dp_padding=%s", dp_size, backend.compact_dp_padding)
     logger.info(f"tinker gateway serving {config.base_model} on :{args.tinker_server_port}")
     # supervise both: a crashed dispatcher must take the HTTP server down with it,
     # not keep answering /healthz while every training future pends forever

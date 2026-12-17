@@ -147,7 +147,7 @@ def test_target_mask_excludes_context_zero_weights_and_padding(qkv_format, objec
         "loss_masks": [torch.tensor([1, 1, 0, 1]), torch.tensor([1, 1])],
         "total_lengths": [6, 4],
         "response_lengths": [4, 2],
-        "full_loss_masks": torch.ones(1, 12) if qkv_format == "thd" else torch.ones(2, 6),
+        "input_loss_masks": torch.ones(1, 12) if qkv_format == "thd" else torch.ones(2, 6),
     }
     batch[objective] = [torch.tensor([1.0, 0.0, 2.0, -1.0]), torch.tensor([0.0, 4.0])]
     mask = tinker_mtp.target_mask(batch, qkv_format=qkv_format)
