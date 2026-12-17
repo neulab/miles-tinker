@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import inspect
 import json
 import logging
+import os
 import secrets
 import time
 from pathlib import Path
@@ -386,8 +387,18 @@ class MilesBackend:
                 if datum.get("padding"):
                     return np.full((target_len, k), -1, dtype=np.int32), np.full((target_len, k), -np.inf, dtype=np.float32)
                 materialized = topk_cache.materialize(datum.get("tenant", ""), datum["tokens"], target_len=target_len)
+                supervised = np.asarray(datum["advantages"]) != 0
                 if materialized is None:
+                    if supervised.any():
+                        raise UserInputError("Score centering: missing sampler candidates for a supervised datum")
                     return np.full((target_len, k), -1, dtype=np.int32), np.full((target_len, k), -np.inf, dtype=np.float32)
+                ids, logps = materialized
+                missing = supervised & ((ids < 0).any(axis=1) | ~np.isfinite(logps).all(axis=1))
+                if missing.any():
+                    raise UserInputError(
+                        f"Score centering: {missing.sum()} of {supervised.sum()} supervised tokens lack full top-{k} "
+                        f"coverage (first missing target {missing.argmax()})"
+                    )
                 return materialized
 
         train_data = _build_train_data(
@@ -396,6 +407,14 @@ class MilesBackend:
             routing=routing_fn,
             topk=topk_fn,
         )
+        if need_topk:
+            logger.info(
+                "tinker score centering: %d datums, %d supervised tokens covered at K=%d, cache=%s",
+                len(slot_datums),
+                sum(np.count_nonzero(datum["advantages"]) for _, datum in slot_datums),
+                k,
+                topk_cache.stats(),
+            )
         if need_routing and self.routing_policy == ROUTING_POLICY_STRICT:
             uncovered = [i for i, ok in enumerate(covered) if not ok]
             if uncovered:
@@ -771,8 +790,11 @@ class MilesBackend:
         requested_topk = int(payload.get("topk_prompt_logprobs") or 0)
         if self.topk_cache is not None:
             request["top_logprobs_num"] = max(requested_topk, self.topk_cache.topk)
-            request["return_flat_raw_output_top_logprobs"] = True
-            request["return_flat_raw_top_logprobs_b64"] = True
+            # SGLang 0.5.22.dev only has flat *input* top-K and rejects the b64
+            # flag for output-only requests. Use the native nested output there.
+            if os.environ.get("MILES_TINKER_FLAT_TOPK", "1") != "0":
+                request["return_flat_raw_output_top_logprobs"] = True
+                request["return_flat_raw_top_logprobs_b64"] = True
         elif requested_topk:
             request["top_logprobs_num"] = requested_topk
         if lora_name is not None:

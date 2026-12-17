@@ -187,6 +187,7 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
     backend_name: Literal["megatron"]
     _mutable_fields: ClassVar[frozenset[str]] = frozenset(
         {
+            "async_save",  # Tinker writes each tenant checkpoint synchronously.
             "ckpt_format",
             "ckpt_step",
             "consumed_train_samples",
@@ -201,6 +202,7 @@ class MegatronArgsNamespace(EnhancedArgparseNamespace):
             "padded_vocab_size",
             "pretrained_checkpoint",
             "rank",
+            "save",
             "skipped_train_samples",
             "train_iters",
             "vocab_size",
