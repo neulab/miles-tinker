@@ -52,6 +52,10 @@ class TinkerConfig(BaseConfig):
         int,
         Arg(help="Maximum tokens the scheduler packs into one training work unit (default: 262144)"),
     ] = 262_144
+    rollout_max_context_len: A[
+        int | None,
+        Arg(help="Limit gateway generation to this context, leaving engine-only prompt and speculative padding."),
+    ] = None
     tinker_max_tokens_per_datum: A[
         int | None,
         Arg(help="Optional cap on tokens (model_input + target) of one Datum (default: model/trainer limit)"),

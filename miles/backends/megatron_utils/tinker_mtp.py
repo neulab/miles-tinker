@@ -112,7 +112,7 @@ def target_mask(batch, *, qkv_format: str) -> torch.Tensor:
     ):
         selected = (torch.as_tensor(value, device=mask.device) != 0) * mask
         masks.append(F.pad(selected, (total - response - 1, 1)))
-    shape = batch["full_loss_masks"].shape
+    shape = batch["input_loss_masks"].shape
     if qkv_format == "bshd":
         packed = torch.stack([F.pad(mask, (0, shape[1] - mask.numel())) for mask in masks])
     elif qkv_format == "thd":
@@ -146,7 +146,7 @@ def _process_window_loss(arguments, *, window: MTPWindow, roll_tensor):
     if labels is None:
         if arguments.get("input_ids") is None:
             raise RuntimeError("Tinker MTP needs input_ids to construct future-token labels")
-        # Miles full_loss_masks already describes label[i] = input_ids[i+1].
+        # target_mask already describes label[i] = input_ids[i+1].
         # Derive labels without shifting that already-aligned mask a second time.
         (labels,) = _roll(
             [arguments["input_ids"]],

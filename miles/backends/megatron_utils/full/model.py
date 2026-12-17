@@ -48,8 +48,8 @@ from megatron.core.optimizer import MegatronOptimizer
 from miles.backends.megatron_utils import tinker_mtp, tinker_perf
 from miles.backends.megatron_utils.adam_params import apply_adam_params, set_clip_grad, should_veto_step
 from miles.backends.megatron_utils.checkpoint import load_checkpoint
+from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.megatron_utils.cp_model_config import _chunk_config, check_per_token_loss_flag
-from miles.backends.megatron_utils.lora.optimizer import reset_grad_metadata_keep_grads
 from miles.backends.megatron_utils.model import (
     _has_loadable_ckpt,
     _zero_grads,
@@ -64,6 +64,7 @@ from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedA
 from miles.backends.training_utils.data.rollout import get_data_iterator
 from miles.backends.training_utils.loss.hub import fused_lm_head
 from miles.backends.training_utils.metrics.log_utils import aggregate_train_losses
+from miles.backends.training_utils.model_companion import ModelCompanionWeightVersionUtils
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.tinker_numerics import finite_per_datum_reports
@@ -82,6 +83,22 @@ SAVE_ITERATION = 1
 # Single tenant: one accumulation window per process. ``pristine`` means the
 # weights and optimizer are still the ones the server started from.
 _state = {"pending_finalize": False, "dirty": False, "num_updates": 0, "pristine": True}
+_mtp_window = tinker_mtp.MTPWindow()
+
+
+def reset_grad_metadata_keep_grads(model_chunks: Sequence[DDP]) -> None:
+    """Reset Megatron DDP's per-pass counters while preserving accumulated gradients.
+
+    Equivalent to DDP.zero_grad_buffer with only buffer.reset() omitted. The
+    LoRA path snapshots its much smaller buffers, which would duplicate every
+    full-model gradient on every work unit here.
+    """
+    for chunk in model_chunks:
+        if getattr(chunk.config, "cuda_graph_impl", "none") != "transformer_engine":
+            for param in chunk.params_with_grad:
+                param.grad_added_to_main_grad = False
+        for group in chunk.bucket_groups + chunk.expert_parallel_bucket_groups:
+            group.reset()
 
 
 def _deferred_finalize(*_args, **_kwargs) -> None:
@@ -141,12 +158,14 @@ def forward_backward(
         replay_ctx = nullcontext()
 
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=batch_id)
+    train_mtp = getattr(args, "enable_mtp_training", False) and not forward_only
     try:
         with (
             timer(tinker_perf.ACTOR_TRAIN_TIMER) if not forward_only else nullcontext(),
             replay_ctx,
             fused_lm_head.maybe_activate(args, model),
-            tinker_mtp.loss_context(getattr(args, "enable_mtp_training", False) and not forward_only),
+            tinker_mtp.accumulate(_mtp_window) if train_mtp else nullcontext(),
+            tinker_mtp.loss_context(train_mtp),
         ):
             losses_reduced = run_forward_backward_pass(
                 args,
@@ -182,6 +201,9 @@ def forward_backward(
 
 
 def optim_step(args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, adam_params: dict) -> dict:
+    mtp_metrics = {}
+    if getattr(args, "enable_mtp_training", False) and _state["pending_finalize"] and not _state["dirty"]:
+        mtp_metrics = _mtp_window.normalize_gradients(model, dp_group=get_parallel_state().intra_dp.group)
     with timer(tinker_perf.ACTOR_TRAIN_TIMER):
         grad_norm, skipped = _step_accumulated_grads(model, optimizer, adam_params)
     if not skipped:
@@ -193,7 +215,7 @@ def optim_step(args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimiz
         "lr": adam_params["learning_rate"],
         "num_updates": _state["num_updates"],
     }
-    return {**metrics, **tinker_perf.pop_optim_window_metrics(args)}
+    return {**metrics, **mtp_metrics, **tinker_perf.pop_optim_window_metrics(args)}
 
 
 def _step_accumulated_grads(model, optimizer, adam_params: dict) -> tuple[float, int]:
@@ -219,6 +241,7 @@ def _step_accumulated_grads(model, optimizer, adam_params: dict) -> tuple[float,
     # step() re-runs prepare_grads (an idempotent copy) then clips by config.clip_grad and all-gathers params
     update_successful, _, _ = optimizer.step()
     assert update_successful, "optimizer.step() reported failure after a finite grad norm"
+    ModelCompanionWeightVersionUtils.bump_weight_version(model)
     discard_grads(model, optimizer)
     return grad_norm, 0
 
@@ -226,12 +249,9 @@ def _step_accumulated_grads(model, optimizer, adam_params: dict) -> tuple[float,
 def discard_grads(model: Sequence[DDP], optimizer: MegatronOptimizer) -> None:
     """Drop the accumulated window: zero DDP grad buffers and optimizer grads."""
     _zero_grads(model, optimizer, False)
+    _mtp_window.reset()
     _state["pending_finalize"] = False
     _state["dirty"] = False
-
-
-def _mutable_backend(backend):
-    return backend.mutable() if hasattr(backend, "mutable") else nullcontext()
 
 
 def save_state(
@@ -248,25 +268,25 @@ def save_state(
     backend = _backend_args(args)
     meta = {"train_mode": "full", **parametrization_fields}
     with write_adapter_dir(Path(root), name, tenant_digest=tenant_digest) as written:
-        with _mutable_backend(backend), inplace_modify_args(backend, {"save": str(written.path), "async_save": False}):
+        with backend.mutable(), inplace_modify_args(backend, {"save": str(written.path), "async_save": False}):
             save(args, SAVE_ITERATION, model, optimizer, None)
         if is_rank0():
             (written.path / FULL_CHECKPOINT_META_FILENAME).write_text(json.dumps(meta, indent=2))
     return written
 
 
-def load_state(
-    args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, path: str, load_optimizer: bool
-) -> None:
-    backend = _backend_args(args)
-    overrides = {
-        "load": path,
-        "finetune": False,
-        "no_load_optim": not load_optimizer,
-        "no_load_rng": True,
-        "ckpt_step": None,
-    }
-    with _mutable_backend(backend), inplace_modify_args(backend, overrides):
+def load_state(args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, path: str, load_optimizer: bool) -> None:
+    # The backend owns no load fields between requests. Install and remove them
+    # with the same scope used during actor initialization.
+    request = MegatronCkptLoadConfig(
+        load=path,
+        resume_from_ckpt=True,
+        finetune=False,
+        no_load_optim=not load_optimizer,
+        no_load_rng=True,
+        ckpt_step=None,
+    )
+    with request.apply(args.backend):
         load_checkpoint(
             model,
             optimizer if load_optimizer else None,
@@ -288,12 +308,18 @@ def reset_to_base(args: Namespace, model: Sequence[DDP], optimizer: MegatronOpti
     discard_grads(model, optimizer)
     if _state["pristine"]:
         return  # nothing trained or loaded since startup: already the base weights and a fresh optimizer
-    backend = _backend_args(args)
-    assert _has_loadable_ckpt(backend.load), f"cannot reset to base: --load {backend.load!r} holds no checkpoint"
-    # weights only; the same backend.load/ckpt_step the init load used (HF via bridge, or a Megatron dir)
-    with _mutable_backend(backend), inplace_modify_args(
-        backend, {"finetune": True, "no_load_optim": True, "no_load_rng": True}
-    ):
+    # serve_tinker validates that the initial trainer load is the engines' HF base.
+    base = args.hf_checkpoint
+    assert _has_loadable_ckpt(base), f"cannot reset to base: {base!r} holds no checkpoint"
+    request = MegatronCkptLoadConfig(
+        load=base,
+        resume_from_ckpt=False,
+        finetune=True,
+        no_load_optim=True,
+        no_load_rng=True,
+        ckpt_step=None,
+    )
+    with request.apply(args.backend):
         load_checkpoint(model, None, None, checkpointing_context={}, skip_load_to_model_and_opt=False, args=args)
     optimizer.reload_model_params()
     _reset_optimizer_state(args, optimizer)

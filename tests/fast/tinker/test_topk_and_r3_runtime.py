@@ -110,6 +110,57 @@ class TestTopkCache:
         # Tenant isolation
         assert cache.materialize("tenant-b", full_seq) is None
 
+    @pytest.mark.parametrize("first_len", [32, 96])
+    def test_interleaved_siblings_keep_their_own_short_turns(self, first_len):
+        # Each first reply ends before (or exactly on) the next 256-token cut.
+        # Later tool responses finish out of order, displacing those first
+        # replies from the bounded bucket shared by all eight siblings.
+        now = [0.0]
+        cache = TopkCache(topk=1, ttl_s=10, clock=lambda: now[0])
+        prompt = [1] * 4000
+        for i in range(8):
+            ids = np.full((first_len, 1), 10 + i)
+            cache.record("t", prompt, [10 + i] * first_len, ids, -ids / 10)
+        for i in reversed(range(8)):
+            # Drop a final stop token to exercise the preceding cut as well.
+            p2 = prompt + [10 + i] * (first_len - 1) + [7] * 400
+            cache.record("t", p2, [20 + i], [[20 + i]], [[-0.25]])
+            ids, lps = cache.materialize("t", p2 + [20 + i])
+            first = slice(len(prompt) - 1, len(prompt) + first_len - 2)
+            np.testing.assert_array_equal(ids[first], 10 + i)
+            np.testing.assert_allclose(lps[first], -(10 + i) / 10)
+            assert ids[-1, 0] == 20 + i
+            assert np.all(ids[first.stop:-1] == -1)
+        now[0] = 11
+        cache.sweep()
+        assert not cache._by_turn and not cache._by_prefix and not len(cache)
+
+    def test_identical_tool_calls_do_not_pin_siblings_or_leak_index_entries(self):
+        now = [0.0]
+        cache = TopkCache(topk=1, max_bytes=24_000, ttl_s=10, clock=lambda: now[0])
+        prompt = [1] * 950
+        tool_call = [8, 9, 10, 11]
+        for _ in range(16):
+            now[0] += 0.01
+            entry_id = cache.record("t", prompt, tool_call, [[1]] * 4, [[-0.5]] * 4)
+            assert cache._entries[entry_id].parent_id is None
+        # Every sibling sampled the same tool call, then received its own result.
+        for i in range(16):
+            now[0] += 0.01
+            p2 = prompt + tool_call + [80 + i] * 400
+            cache.record("t", p2, [20 + i], [[20 + i]], [[-0.25]])
+            ids, _ = cache.materialize("t", p2 + [20 + i])
+            np.testing.assert_array_equal(ids[949:953], 1)
+            assert ids[-1, 0] == 20 + i
+            assert cache.stats()["bytes"] <= cache.max_bytes
+            # One auxiliary index reference per live turn and no stale anchors.
+            refs = [e for bucket in cache._by_turn.values() for e in bucket]
+            assert sorted(refs) == sorted(cache._entries)
+        assert cache.stats()["evictions"] > 0
+        now[0] = 11
+        cache.sweep()
+        assert not cache._by_turn and not cache._by_prefix and not len(cache)
+
     def test_longest_prefix_fallback_for_trailing_obs_and_truncation(self):
         cache = TopkCache(topk=2, prefix_stride=4)
         p1 = [1, 2, 3, 4]
@@ -342,7 +393,17 @@ async def test_miles_backend_handleless_r3_and_topk_score_centering(monkeypatch)
     assert outputs[0]["metrics"] == {"sc_active_tokens": 4.0, "sc_head_mass": 3.6}
 
     # Strict R3 policy rejects an uncached datum with UserInputError
-    uncached = {**datum, "tokens": [99, 98, 97, 96], "target_len": 3, "target_tokens": [98, 97, 96]}
+    # Isolate missing routing from missing score-centering candidates. This datum
+    # must have three aligned labels, logprobs and advantages, plus valid top-K.
+    uncached = {
+        **datum,
+        "tokens": [99, 98, 97, 96],
+        "target_len": 3,
+        "target_tokens": [98, 97, 96],
+        "sampling_logprobs": [-0.2, -0.3, -0.4],
+        "advantages": [1.0, 1.0, 1.0],
+    }
+    topk_cache.record("alice", [99], [98, 97, 96], [[98, 7], [97, 8], [96, 9]], [[-0.2, -2], [-0.3, -2], [-0.4, -2]])
     with pytest.raises(UserInputError, match="no routing is cached"):
         await backend.forward_backward(2, [(0, uncached)], "score_centering", {})
 
@@ -532,3 +593,31 @@ async def test_incremental_routing_resets_prefix_reuse_on_weight_push_and_separa
     assert covered2 == [True, True]
     np.testing.assert_array_equal(train_data2["rollout_routed_experts"][0], r1)
     np.testing.assert_array_equal(train_data2["rollout_routed_experts"][1], np.concatenate([r2_full, r3_delta]))
+
+
+def test_nested_topk_and_supervised_coverage_after_compaction(monkeypatch):
+    monkeypatch.setenv("MILES_TINKER_FLAT_TOPK", "0")
+    cache = TopkCache(topk=2)
+    backend = MilesBackend(None, "", topk_cache=cache, train_mode="full")
+    prompt, gen = [1] * 260, [7, 8]
+    params = tinker_types.SamplingParams(max_tokens=4).model_dump()
+    request = backend._generate_request(
+        dict(prompt_tokens=prompt, sampling_params=params, prompt_logprobs=False, topk_prompt_logprobs=0), None
+    )
+    assert request["top_logprobs_num"] == 2 and "return_flat_raw_top_logprobs_b64" not in request
+    cache.record("t", prompt, gen, [[7, 10], [8, 11]], [[-0.1, -3.0], [-0.2, -4.0]])
+    datum = dict(
+        tenant="t",
+        tokens=prompt + gen,
+        target_len=261,
+        target_tokens=prompt[1:] + gen,
+        advantages=[0.0] * 259 + [0.5, -0.5],
+    )
+    data, _ = backend._materialize_batch([(0, datum)], need_routing=False, need_topk=True)
+    assert data["rollout_topk_token_ids"][0][-2:, 0].tolist() == gen
+    datum["advantages"][0] = 0.5
+    with pytest.raises(UserInputError, match="lack full top-2 coverage"):
+        backend._materialize_batch([(0, datum)], need_routing=False, need_topk=True)
+    datum["tenant"] = "another"
+    with pytest.raises(UserInputError, match="missing sampler candidates"):
+        backend._materialize_batch([(0, datum)], need_routing=False, need_topk=True)

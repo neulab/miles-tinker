@@ -170,7 +170,10 @@ def validate_args(args):
         assert enable_dp_attention
 
     if sglang_attention_dp_enabled(
-        attn_dp_size=args.sglang_attn_dp_size, enable_dp_attention=enable_dp_attention, dp_size=args.sglang_dp_size
+        # --attn-dp-size did not exist on SGLang 0.5.22.dev.
+        attn_dp_size=getattr(args, "sglang_attn_dp_size", 1),
+        enable_dp_attention=enable_dp_attention,
+        dp_size=args.sglang_dp_size,
     ):
         args.router_dp_aware = True
 

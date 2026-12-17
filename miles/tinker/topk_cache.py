@@ -143,6 +143,10 @@ class TopkCache:
         self._entries: dict[int, TopkEntry] = {}
         # Tuples of ints (not deques) so CPython's cyclic GC untracks them and gen-2 GC stays O(1) ms.
         self._by_prefix: dict[tuple[str, int, bytes], tuple[int, ...]] = {}
+        # Each active turn has one durable anchor at the last regular cut
+        # before its end. Other prefix buckets are bounded and may lose a
+        # short response among concurrent siblings sharing the same prompt.
+        self._by_turn: dict[tuple[str, int, bytes], tuple[int, ...]] = {}
         self._bytes = 0
         self._next_id = 1
         self._records = 0
@@ -283,13 +287,20 @@ class TopkCache:
             _push_prefix_candidate(self._by_prefix, key, entry.entry_id)
             cut_keys.append(key)
         entry.cut_keys = tuple(cut_keys)
+        if len(cut_keys) >= 2:
+            key = cut_keys[-2]
+            self._by_turn[key] = (entry.entry_id, *self._by_turn.get(key, ()))
 
     def _unindex(self, entry: TopkEntry) -> None:
+        if len(entry.cut_keys) >= 2:
+            _remove_prefix_candidate(self._by_turn, entry.cut_keys[-2], entry.entry_id)
         for key in entry.cut_keys:
             _remove_prefix_candidate(self._by_prefix, key, entry.entry_id)
 
     def _live_candidates(self, key: tuple) -> list[TopkEntry]:
-        ids = self._by_prefix.get(key)
+        ids = self._by_prefix.get(key, ())
+        if turns := self._by_turn.get(key):
+            ids = tuple(dict.fromkeys((*ids, *turns)))
         if not ids:
             return []
         return [self._entries[i] for i in ids if i in self._entries]
@@ -307,8 +318,10 @@ class TopkCache:
             best_entry: TopkEntry | None = None
             best_key = (-1, -1, -1)
             for entry in candidates:
+                if entry.prompt_len >= prompt.size:
+                    continue  # A sibling prompt cannot contribute generated rows.
                 lcp = _lcp(entry.tokens, prompt)
-                if lcp <= 1:
+                if lcp <= max(1, entry.prompt_len):
                     continue
                 is_complete = int(lcp >= entry.tokens.size)
                 score = (lcp, is_complete, entry.entry_id)
