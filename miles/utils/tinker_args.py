@@ -45,6 +45,14 @@ def validate_tinker_serve_args(args) -> None:
                 "Tinker LoRA gateway with TP*EP > 1: adapter grads marked for TP/EP sum-reduction are re-summed on "
                 "every forward_backward call, so a multi-call optim window double-counts them; prefer TP=1, EP=1."
             )
+    kl_coef = float(getattr(args, "tinker_kl_coef", 0.0) or 0.0)
+    assert kl_coef >= 0.0, f"--tinker-kl-coef must be >= 0, got {kl_coef}"
+    if kl_coef:
+        assert args.tinker_train_mode == "full", (
+            "--tinker-kl-coef needs --tinker-train-mode full: the reference is the starting base weights "
+            "(a LoRA slot's reference would be the base model with the adapter off)"
+        )
+        logger.info(f"Tinker KL penalty to the starting weights: coef={kl_coef} type={args.tinker_kl_type}")
     assert not args.calculate_per_token_loss, "Tinker losses are exact sums; drop --calculate-per-token-loss"
     if getattr(args, "tinker_custom_loss", None):
         # fail fast on a bad path, in the serve process, before any trainer starts

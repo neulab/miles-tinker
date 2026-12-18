@@ -1915,6 +1915,24 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 "(signature in loss_hub/tinker_losses.py). Repeatable; imported at startup, so a bad path fails fast",
             )
             parser.add_argument(
+                "--tinker-kl-coef",
+                type=float,
+                default=0.0,
+                help="Full fine-tuning: add tinker-kl-coef * sum_t w_t * KL_t(policy || starting weights) to every "
+                "loss but cross_entropy, where w_t are the datum's loss_fn_inputs weights (the client's per-token "
+                "normalization, 0 on untrained tokens; required when > 0). The starting weights stay in pinned CPU "
+                "memory and are swapped in for one forward-only pass per forward_backward. Metrics kl:sum, "
+                "kl_token_sum:sum, kl_tokens:sum per request and kl_ref/* per optim step. 0 disables (default: 0)",
+            )
+            parser.add_argument(
+                "--tinker-kl-type",
+                type=str,
+                choices=["k1", "k2", "k3", "low_var_kl"],
+                default="low_var_kl",
+                help="KL estimator for --tinker-kl-coef, miles' compute_approx_kl (default: low_var_kl, as "
+                "--use-kl-loss --kl-loss-type low_var_kl)",
+            )
+            parser.add_argument(
                 "--tinker-retrieve-poll-timeout-s",
                 type=float,
                 default=20.0,

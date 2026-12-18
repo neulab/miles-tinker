@@ -10,6 +10,9 @@ The SDK's forward_backward_custom sends client-side gradients as
 also the custom-loss backend.
 
 Config keys and defaults follow the Tinker docs.
+
+Full fine-tuning can add a KL penalty to the starting weights to every loss
+but cross_entropy (--tinker-kl-coef, ``_kl_to_reference``).
 """
 
 import functools
@@ -109,6 +112,58 @@ def _drop_masked_out(batch: RolloutBatch, per_sample_loss: list[torch.Tensor]) -
     return [loss * mask.any() for loss, mask in zip(per_sample_loss, masks, strict=True)]
 
 
+def _kl_to_reference(
+    args: Namespace, batch: RolloutBatch, log_probs: list[torch.Tensor], per_sample_loss: list[torch.Tensor]
+) -> tuple[list[torch.Tensor], list[dict[str, torch.Tensor]] | None]:
+    """--tinker-kl-coef: add ``coef * sum_t w_t * KL_t(policy || reference)`` to each datum's loss.
+
+    ``ref_log_probs`` are the reference (starting) weights' logprobs of the same tokens, scored by the
+    trainer just before this pass (full/reference.py). KL_t is miles' ``compute_approx_kl`` with
+    ``--tinker-kl-type`` (default ``low_var_kl``, as ``--use-kl-loss --kl-loss-type low_var_kl``).
+
+    The per-token weights w_t are the datum's ``loss_fn_inputs["weights"]``. The advantage losses do not
+    otherwise read them. The client sends there the normalization it folded into the advantages, on the
+    tokens it trains (0 on prompt and tool-output tokens), so the penalty is reduced exactly like the
+    policy-gradient term. That is miles' own rule: ``loss = pg + kl_loss_coef * sum_of_sample_mean(kl)``
+    reduces both terms with the same per-token weights. A request without weights cannot be normalized
+    and is refused (a silently skipped penalty would train a different objective).
+
+    Returns the new per-datum losses and per-datum metrics, summed by the gateway as ``<name>:sum``:
+    ``kl`` = sum_t w_t * KL_t (the penalty before the coefficient; with weights that sum to 1 over a
+    request, the request's mean KL), ``kl_token_sum`` / ``kl_tokens`` = the plain KL sum and the count
+    of trained (w_t != 0) tokens, so ``kl_token_sum:sum / kl_tokens:sum`` is the per-token mean.
+    """
+    coef = float(getattr(args, "tinker_kl_coef", 0.0) or 0.0)
+    reference = batch.get("ref_log_probs")
+    if not coef or reference is None:
+        return per_sample_loss, None
+    weights = batch.get("loss_weights")
+    if weights is None:
+        raise ValueError(
+            "--tinker-kl-coef > 0 needs loss_fn_inputs['weights'] on every datum: the per-token weights that "
+            "reduce the KL penalty like the policy-gradient term (the client's normalization, 0 on untrained tokens)"
+        )
+    from miles.backends.training_utils.loss_hub.math_utils import compute_approx_kl
+
+    kl_type = getattr(args, "tinker_kl_type", "low_var_kl") or "low_var_kl"
+    out, metrics = [], []
+    for loss, lp, ref_lp, w in zip(per_sample_loss, log_probs, reference, weights, strict=True):
+        kl = compute_approx_kl(lp, _like(ref_lp, lp).detach(), kl_loss_type=kl_type)
+        kl = torch.nan_to_num(kl, nan=0.0, posinf=0.0, neginf=0.0)
+        w = _like(w, kl)
+        weighted = (w * kl).sum()
+        out.append(loss + coef * weighted)
+        trained = w != 0
+        metrics.append(
+            {
+                "kl": weighted.detach(),
+                "kl_token_sum": torch.where(trained, kl, kl.new_zeros(())).sum().detach(),
+                "kl_tokens": trained.sum(),
+            }
+        )
+    return out, metrics
+
+
 def _finish(
     batch: RolloutBatch,
     logits: torch.Tensor,
@@ -117,6 +172,14 @@ def _finish(
     per_sample_metrics: list[dict[str, torch.Tensor]] | None = None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     per_sample_loss = _drop_masked_out(batch, per_sample_loss)
+    if per_sample_metrics is not None:
+        # a DP padding row reports nothing (its loss is already zeroed above)
+        masks = batch.get("loss_masks")
+        if masks is not None:
+            per_sample_metrics = [
+                metrics if bool(torch.as_tensor(mask).any()) else {name: 0.0 for name in metrics}
+                for metrics, mask in zip(per_sample_metrics, masks, strict=True)
+            ]
     if per_sample_loss:
         loss = torch.stack(per_sample_loss).sum()
     else:
@@ -150,7 +213,8 @@ def importance_sampling_loss_function(
     for lp, sampling, adv in zip(log_probs, batch["rollout_log_probs"], batch["advantages"], strict=True):
         ratio = torch.exp(lp - _like(sampling, lp))
         per_sample.append(-(ratio * _like(adv, lp)).sum())
-    return _finish(batch, logits, log_probs, per_sample)
+    per_sample, kl_metrics = _kl_to_reference(args, batch, log_probs, per_sample)
+    return _finish(batch, logits, log_probs, per_sample, kl_metrics)
 
 
 def ppo_loss_function(
@@ -169,7 +233,8 @@ def ppo_loss_function(
         advantages = _like(adv, lp)
         objective = torch.minimum(ratio * advantages, torch.clamp(ratio, clip_low, clip_high) * advantages)
         per_sample.append(-objective.sum())
-    return _finish(batch, logits, log_probs, per_sample)
+    per_sample, kl_metrics = _kl_to_reference(args, batch, log_probs, per_sample)
+    return _finish(batch, logits, log_probs, per_sample, kl_metrics)
 
 
 def cispo_loss_function(
@@ -187,7 +252,8 @@ def cispo_loss_function(
         ratio = torch.exp(lp - _like(sampling, lp))
         coefficient = torch.clamp(ratio, clip_low, clip_high).detach()
         per_sample.append(-(coefficient * lp * _like(adv, lp)).sum())
-    return _finish(batch, logits, log_probs, per_sample)
+    per_sample, kl_metrics = _kl_to_reference(args, batch, log_probs, per_sample)
+    return _finish(batch, logits, log_probs, per_sample, kl_metrics)
 
 
 def dro_loss_function(
@@ -204,7 +270,8 @@ def dro_loss_function(
         divergence = lp - _like(sampling, lp)
         objective = lp * _like(adv, lp) - 0.5 * beta * divergence**2
         per_sample.append(-objective.sum())
-    return _finish(batch, logits, log_probs, per_sample)
+    per_sample, kl_metrics = _kl_to_reference(args, batch, log_probs, per_sample)
+    return _finish(batch, logits, log_probs, per_sample, kl_metrics)
 
 
 # -------- custom losses (--tinker-custom-loss NAME=module:function) --------
@@ -296,6 +363,9 @@ def custom_loss_function(
         )
         per_sample.append(per_token.sum())
         per_sample_metrics.append(metrics)
+    per_sample, kl_metrics = _kl_to_reference(args, batch, log_probs, per_sample)
+    if kl_metrics is not None:
+        per_sample_metrics = [{**metrics, **kl} for metrics, kl in zip(per_sample_metrics, kl_metrics, strict=True)]
     return _finish(batch, logits, log_probs, per_sample, per_sample_metrics)
 
 
