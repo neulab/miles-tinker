@@ -65,6 +65,7 @@ async def serve(args):
         sampler_versions_to_keep=args.tinker_sampler_versions_to_keep,
         coalesce_wait_s=args.tinker_coalesce_wait_s,
         max_concurrent_samples=args.tinker_max_concurrent_samples,
+        max_tokens_per_datum=args.tinker_max_tokens_per_datum,
     )
     router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
     backend = MilesBackend(args, trainer, router_url, inference_controller=inference_controller)
