@@ -891,6 +891,38 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--engine-api-key-file",
+                type=str,
+                default=None,
+                help=(
+                    "File holding the API key of keyed SGLang engines (SGLang --api-key; one key for the API and "
+                    "admin routes). Sent as 'Authorization: Bearer' on every engine and router request, and given "
+                    "to the SGLang router from the file (never on a command line). Default: $SGLANG_API_KEY_FILE, "
+                    "else --sglang-api-key."
+                ),
+            )
+            parser.add_argument(
+                "--weight-version-offset",
+                type=str,
+                default="0",
+                help=(
+                    "Added to the weight version miles publishes to the engines (disk-delta), so a restarted "
+                    "trainer continues the engines' version numbering instead of restarting at 1. An integer, or "
+                    "'auto': the larger of the last version recorded in --weight-version-state-file and the "
+                    "numeric versions the engines report at startup (default: 0)."
+                ),
+            )
+            parser.add_argument(
+                "--weight-version-state-file",
+                type=str,
+                default=None,
+                help=(
+                    "JSON file where disk-delta records each published engine version (read by "
+                    "--weight-version-offset auto). Default: <--update-weight-disk-dir>.version.json, beside the "
+                    "delta stream, which a restart clears."
+                ),
+            )
+            parser.add_argument(
                 "--update-weight-transfer-mode",
                 choices=["broadcast", "p2p", "disk-delta"],
                 default="broadcast",

@@ -111,6 +111,45 @@ gateway's mode (`UserInputError`).
 - Deleting a checkpoint (`DELETE .../checkpoints/...`) removes the directory;
   a missing checkpoint is treated as already deleted.
 
+## Engine weight versions across restarts (disk-delta)
+
+Every full-weight push publishes stream version k (`weight_v{k:06d}/` under
+`--update-weight-disk-dir`, k = 1, 2, ... from the first push after startup)
+and labels the engines with weight version `k + offset`; `save_weights_for_sampler`
+returns that label as the sampler version, and engine responses carry it in
+`meta_info.weight_version`.
+
+- A restart clears the delta stream and starts it again at k = 1. With the
+  default `--weight-version-offset 0` the engine labels restart too, so a
+  consumer that orders samples by engine version (a staleness filter) sees
+  versions go backwards.
+- `--weight-version-offset N` labels the first push after the restart N + 1.
+  `--weight-version-offset auto` takes N = the larger of the last label
+  recorded in `--weight-version-state-file` (default
+  `<--update-weight-disk-dir>.version.json`, written after every successful
+  reload) and the numeric labels the engines report at startup, so labels
+  always rise.
+- Which N keeps "label = weights after step label - 1" (step k's weights carry
+  label k + 1, the launch push label 1): the client resumes from its checkpoint
+  of step s and pushes those weights first, so N = s gives that push label
+  s + 1. `auto` keeps labels rising but counts the replayed steps again when
+  the client resumes from a checkpoint older than the last push.
+- MSL's frontend (`src/platoon_spool`) reads the engine labels from its spool
+  (`weight_version` per call) and maps them to platoon policy versions; restart
+  the backend with `--weight-version-offset <resumed step>` so the labels keep
+  that map.
+
+## Keyed engines
+
+`--engine-api-key-file PATH` (or `$SGLANG_API_KEY_FILE`): the key of engines
+started with SGLang `--api-key` (one key for the API and admin routes). It goes
+out as `Authorization: Bearer` on every engine request (weight sync, pause and
+continue, flush, version, health and info probes), on `/generate`, and on the
+router's worker registration; the SGLang router gets it from the file through
+`miles.backends.sglang_utils.keyed_router`. The key never appears on a command
+line. An engine with a separate admin key is not supported. The miles router
+(`--use-miles-router`) does not forward keys and is refused with a key file.
+
 ## Memory and performance (Qwen3-4B, 8 H200 trainers TP=1/DP=8)
 
 - Static ~30 GB per rank (bf16 params, replicated fp32 grad buffer, distributed

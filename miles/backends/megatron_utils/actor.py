@@ -912,9 +912,9 @@ class MegatronTrainRayActor(TrainRayActor):
             if self.args.ci_test and len(rollout_engines) > 0 and not is_lora_enabled(self.args):
                 engine = random.choice(rollout_engines)
                 engine_version = async_utils.run(engine.get_weight_version())
-                if str(engine_version) != str(self.weight_updater.weight_version):
+                if str(engine_version) != str(self.weight_updater.engine_weight_version):
                     raise RuntimeError(
-                        f"Weight version mismatch! Engine: {engine_version}, Updater: {self.weight_updater.weight_version}"
+                        f"Weight version mismatch! Engine: {engine_version}, Updater: {self.weight_updater.engine_weight_version}"
                     )
 
             if getattr(self.args, "keep_old_actor", False):
@@ -933,7 +933,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if process_groups_are_temporary:
             destroy_process_groups()
 
-        return self.weight_updater.weight_version
+        return self.weight_updater.engine_weight_version
 
     @with_logs
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:

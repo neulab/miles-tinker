@@ -5,6 +5,7 @@ import logging
 import os
 import queue
 import shutil
+import time
 from argparse import Namespace
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -97,6 +98,13 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         # apply to the engines' checkpoint files
         self._cast: dict[str, torch.dtype] = {}
         self._baseline_captured = False
+        # The engine-facing version is the stream's own version + this offset (--weight-version-offset), so a
+        # restarted trainer continues the engines' numbering; the delta stream itself restarts at 1.
+        self.version_offset = 0
+        self._offset_spec = str(getattr(args, "weight_version_offset", "0") or "0")
+        self._version_state_file = getattr(args, "weight_version_state_file", None) or (
+            f"{os.path.normpath(self.delta_dir)}.version.json"
+        )
         # Post-write hook: object-store-backed shared filesystems lack cross-host
         # read-after-write consistency, so written files need an explicit step
         # (e.g. uploading them to the backing object store) before the engines can see them.
@@ -172,6 +180,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         layout as that canonical checkpoint because deltas operate on raw bytes. pull_weights(0)
         makes each host materialize its local base now, overlapped with the snapshot gather, so the
         first real sync only pays the delta apply."""
+        self._resolve_version_offset()
         # a prior run's versions would apply against the wrong base; start the dir clean
         pulls = []
         if dist.get_rank() == 0:
@@ -259,7 +268,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                         async_utils.submit(
                             client.update_weights_from_disk(
                                 model_path=self.args.update_weight_local_checkpoint_dir,
-                                weight_version="0",
+                                weight_version=str(self.version_offset),
                             )
                         )
                         for client in self.rollout_engines
@@ -268,7 +277,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 check_weight_sync_results(results, is_lora=False)
             else:
                 # TODO: temporarily weaken checkers; should enhance and fix related logics
-                _update_weight_version_if_unset(self.rollout_engines, "0")
+                _update_weight_version_if_unset(self.rollout_engines, str(self.version_offset))
             logger.info(
                 "[disk delta] captured baseline snapshot of %d tensors from %s (%d cast to the checkpoint dtype)",
                 len(self._snapshot),
@@ -276,6 +285,31 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                 len(self._cast),
             )
         dist.barrier(group=get_gloo_group())
+
+    def engine_version(self, weight_version: int) -> int:
+        """The version the engines report for the stream's ``weight_version``."""
+        return weight_version + self.version_offset
+
+    def _resolve_version_offset(self) -> None:
+        """--weight-version-offset, decided on rank 0 (it asks the engines) and shared with every rank."""
+        decided: list[int | None] = [None]
+        if dist.get_rank() == 0:
+            reported = None
+            if self._offset_spec == "auto" and self.rollout_engines:
+                reported = async_utils.wait_futures(
+                    [async_utils.submit(client.get_weight_version()) for client in self.rollout_engines]
+                )
+            decided[0] = resolve_version_offset(
+                self._offset_spec, state_version=read_version_state(self._version_state_file), engine_versions=reported
+            )
+            logger.info(
+                "[disk delta] engine weight versions continue from %d (--weight-version-offset %s; state file %s)",
+                decided[0],
+                self._offset_spec,
+                self._version_state_file,
+            )
+        dist.broadcast_object_list(decided, src=0, group=get_gloo_group())
+        self.version_offset = int(decided[0])
 
     def _begin_encode(self, weight_version: int) -> None:
         """Set up this version's diff/compress pipeline: each ``send_bucket`` copies one tensor at
@@ -424,7 +458,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
                     async_utils.submit(
                         client.update_weights_from_disk(
                             model_path=self.args.update_weight_local_checkpoint_dir,
-                            weight_version=str(weight_version),
+                            weight_version=str(self.engine_version(weight_version)),
                         )
                     )
                     for client in self.rollout_engines
@@ -434,6 +468,7 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             async_utils.wait_futures(
                 [async_utils.submit(client.continue_generation()) for client in self.rollout_engines]
             )
+            write_version_state(self._version_state_file, self.engine_version(weight_version), weight_version)
         dist.barrier(group=get_gloo_group())
 
     def _record_metrics(self, weight_version: int) -> None:
@@ -486,3 +521,36 @@ def _update_weight_version_if_unset(rollout_engines: Sequence[SGLangApiClient], 
             for client in unset
         ]
     )
+
+
+def resolve_version_offset(spec: str, *, state_version: int | None, engine_versions: Sequence | None) -> int:
+    """The engine version offset: ``spec`` as a non-negative integer, or for ``"auto"`` the larger of the last
+    published version on record and the engines' numeric versions (an engine that never took a sync reports
+    "default"; one restarted from its checkpoint reports 0 or nothing)."""
+    if spec != "auto":
+        try:
+            offset = int(spec)
+        except ValueError:
+            raise ValueError(f"--weight-version-offset must be an integer or 'auto', not {spec!r}") from None
+        if offset < 0:
+            raise ValueError(f"--weight-version-offset must be >= 0, not {offset}")
+        return offset
+    numeric = [int(v) for v in (engine_versions or []) if v is not None and str(v).strip().isdigit()]
+    return max([state_version or 0, *numeric])
+
+
+def read_version_state(path: str) -> int | None:
+    """The last engine version recorded in ``path`` (None if there is no record)."""
+    try:
+        with open(path) as f:
+            return int(json.load(f)["engine_version"])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError(f"unreadable weight version state {path!r}: {error}") from None
+
+
+def write_version_state(path: str, engine_version: int, stream_version: int) -> None:
+    """Record a published engine version (atomically), for --weight-version-offset auto after a restart."""
+    record = {"engine_version": int(engine_version), "stream_version": int(stream_version), "time": time.time()}
+    _atomic_write(path, json.dumps(record).encode())

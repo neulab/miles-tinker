@@ -249,3 +249,54 @@ def test_kl_and_ppo_match_miles_policy_loss_on_synthetic_tensors(losses, monkeyp
     loss.backward()
     assert loss.item() == pytest.approx(miles_loss.item(), rel=1e-5)
     assert torch.allclose(logits.grad, miles_lp.grad, atol=1e-6)
+
+
+def test_per_experiment_normalization_matches_miles_rollout_means(losses, monkeypatch):
+    """MSL's trainer: each segment is a sample whose rollout_id is its experiment; miles divides each sample's
+    token sum by its experiment's loss-mask total over the batch (rollout_mask_sums) and the batch by the global
+    batch size G (loss.py), for the PPO term and the KL term alike. A Tinker client that sends, on each datum,
+    weights w_t = mask_t / (G * N_experiment) and advantages A * w_t gets the same loss and gradient: the
+    frontend's per-experiment normalization (MSL src/platoon_spool, SPOOL_LOSS_NORM=experiment)."""
+    from types import SimpleNamespace
+
+    import miles.backends.training_utils.cp_utils as cp_utils
+    from miles.backends.training_utils.loss_hub.math_utils import compute_approx_kl, compute_policy_loss
+
+    monkeypatch.setattr(cp_utils, "get_parallel_state", lambda: SimpleNamespace(cp=SimpleNamespace(size=1)))
+    gen = torch.Generator().manual_seed(1)
+    # five segments of three experiments (experiment 0 split into three segments by the condenser)
+    experiment = [0, 0, 1, 0, 2]
+    lengths = [6, 4, 9, 3, 5]
+    adv_of = {0: 0.7, 1: -0.4, 2: 0.2}
+    masks = [(torch.rand(n, generator=gen) > 0.3).long() for n in lengths]
+    masks[3] = torch.zeros(3, dtype=torch.long)
+    masks[3][1] = 1
+    G = 8  # the global batch size: a constant divisor of the whole batch
+    n_exp = {e: sum(int(m.sum()) for m, x in zip(masks, experiment) if x == e) for e in set(experiment)}
+    denominators = [torch.tensor(float(n_exp[e])) for e in experiment]
+    current = [-torch.rand(n, generator=gen) * 3 for n in lengths]
+    rollout = [lp + 0.2 * torch.randn(n, generator=gen) for lp, n in zip(current, lengths)]
+    ref = [lp + 0.5 * torch.randn(n, generator=gen) for lp, n in zip(current, lengths)]
+
+    miles_lp = torch.cat(current).clone().requires_grad_(True)
+    reducer = cp_utils.get_sum_of_sample_mean(lengths, lengths, masks, qkv_format="thd", denominators=denominators)
+    advantages = torch.cat([torch.full((n,), adv_of[e]) for n, e in zip(lengths, experiment)])
+    pg, _ = compute_policy_loss(torch.cat(rollout) - miles_lp, advantages, 0.2, 0.28)
+    kl = compute_approx_kl(miles_lp, torch.cat(ref), kl_loss_type="low_var_kl")
+    miles_loss = (reducer(pg) + 0.01 * reducer(kl)) / G
+    miles_loss.backward()
+
+    weights = [m.float() / (G * n_exp[e]) for m, e in zip(masks, experiment)]
+    batch, logits = _batch(
+        [lp.tolist() for lp in current],
+        [[1] * n for n in lengths],
+        rollout_log_probs=[r.tolist() for r in rollout],
+        advantages=[(adv_of[e] * w).tolist() for e, w in zip(experiment, weights)],
+        loss_weights=[w.tolist() for w in weights],
+        ref_log_probs=ref,
+        loss_fn_config={"clip_low_threshold": 0.8, "clip_high_threshold": 1.28},
+    )
+    loss, _ = losses.ppo_loss_function(Namespace(tinker_kl_coef=0.01, tinker_kl_type="low_var_kl"), batch, logits, None)
+    loss.backward()
+    assert loss.item() == pytest.approx(miles_loss.item(), rel=1e-5)
+    assert torch.allclose(logits.grad, miles_lp.grad, atol=1e-7)

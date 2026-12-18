@@ -88,6 +88,13 @@ class WeightUpdater:
         assert self.protocol.is_sender is not None, "connect() must set is_sender"
         self._registered_adapters.clear()
 
+    @property
+    def engine_weight_version(self) -> int:
+        """The version the engines report for the current weights: ``weight_version`` plus the protocol's
+        offset (disk-delta --weight-version-offset), which a restarted trainer uses to keep versions rising."""
+        engine_version = getattr(self.protocol, "engine_version", None)
+        return self.weight_version if engine_version is None else engine_version(self.weight_version)
+
     def pop_metrics(self) -> dict[str, float]:
         """Return and clear the protocol's metrics; the actor drains them onto the step log."""
         return self.protocol.pop_metrics()
