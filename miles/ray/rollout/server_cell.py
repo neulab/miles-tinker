@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 
+from miles.utils.engine_auth import engine_api_key_file, resolve_engine_api_key
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, probe_server_healthy
 from miles.backends.sglang_utils.sglang_engine import build_server_url
 from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient, use_legacy_router_api
@@ -155,8 +156,13 @@ class ServerCell:
         return self.addr_info.server_url
 
     @property
+    def _api_key(self) -> str | None:
+        """The key file's key (miles.utils.engine_auth), else the cell's legacy --sglang-api-key."""
+        return resolve_engine_api_key(self.args) if engine_api_key_file(self.args) else self.meta.sglang_api_key
+
+    @property
     def api_client(self) -> SGLangApiClient:
-        return SGLangApiClient(server_url=self.server_url)
+        return SGLangApiClient(server_url=self.server_url, api_key=self._api_key)
 
     async def init(self) -> None:
         if (external_server_url := self.meta.external_server_url) is not None:
@@ -174,7 +180,7 @@ class ServerCell:
 
     async def _tick_when_initializing(self) -> None:
         addr_info = self._state.addr_info
-        if not await probe_server_healthy(server_url=addr_info.server_url, api_key=self.meta.sglang_api_key):
+        if not await probe_server_healthy(server_url=addr_info.server_url, api_key=self._api_key):
             return
 
         if self.meta.external_server_url is not None:
@@ -184,7 +190,7 @@ class ServerCell:
             await self.check_weights(action="snapshot", allow_quant_error=False, selector="all", skip_list=None)
 
         if self.meta.needs_offload:
-            api_client = SGLangApiClient(server_url=addr_info.server_url)
+            api_client = SGLangApiClient(server_url=addr_info.server_url, api_key=self._api_key)
             await api_client.release_memory_occupation()
             await api_client.resume_memory_occupation(tags=[GPU_MEMORY_TYPE_WEIGHTS])
 
@@ -206,7 +212,7 @@ class ServerCell:
             self._mark_serving()
 
     async def _check_external_engine(self, *, server_url: str) -> None:
-        api_client = SGLangApiClient(server_url=server_url)
+        api_client = SGLangApiClient(server_url=server_url, api_key=self._api_key)
         check_external_engine_server_info(
             self.args,
             server_info=await api_client.get_server_info(),

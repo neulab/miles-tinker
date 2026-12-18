@@ -9,6 +9,8 @@ from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.rollout.session.config import compute_session_server_config
 from miles.router.config import compute_miles_router_config
 from miles.utils import dumper_utils
+from miles.backends.sglang_utils.keyed_router import router_launch_argv
+from miles.utils.engine_auth import engine_api_key_file
 from miles.utils.workers.argv_utils import config_to_argv, python_argv_prefix
 from miles.utils.workers.launch_gate import GATE_PORT_NAME
 from miles.utils.workers.worker_spec import CommandWorkerSpec, LaunchCommandContext, PortInfo, SchedulingSpec
@@ -39,6 +41,7 @@ def _compute_spec_router(args, model_idx: int, model_cfg: ModelConfig) -> Comman
 
         if args.use_miles_router:
             assert not model_cfg.has_pd_disaggregation, "miles router does not support PD disaggregation."
+            assert not engine_api_key_file(args), "keyed engines (--engine-api-key-file) need the SGLang router"
             router_config = compute_miles_router_config(args, host=primary.host, port=primary.port)
             launch_argv = [*interpreter_prefix, "-m", "miles.router.router", *config_to_argv(router_config)]
         else:
@@ -50,12 +53,10 @@ def _compute_spec_router(args, model_idx: int, model_cfg: ModelConfig) -> Comman
                 has_pd_disaggregation=model_cfg.has_pd_disaggregation,
             )
             logger.info(f"Launch router with args: {router_args}")
-            launch_argv = [
-                *interpreter_prefix,
-                "-m",
-                "sglang_router.launch_router",
-                *router_args_to_argv(router_args),
-            ]
+            # with keyed engines the key reaches the router from its file, never on argv (keyed_router.py)
+            launch_argv = router_launch_argv(
+                list(interpreter_prefix), router_args_to_argv(router_args), engine_api_key_file(args)
+            )
 
         return shlex.join(launch_argv)
 

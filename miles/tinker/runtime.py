@@ -17,6 +17,7 @@ from pathlib import Path
 
 import aiohttp
 
+from miles.utils.engine_auth import auth_headers, resolve_engine_api_key
 from miles.ray.rollout.train_data_conversion import ROLLOUT_DATA_VALUE_SPEC
 from miles.tinker.core.service import ExecutorBackend
 from miles.tinker.core.types import UserInputError
@@ -195,7 +196,10 @@ class MilesBackend(ExecutorBackend):
         In-flight posts are bounded by the service's sample semaphore."""
         if self._generate_client is None or self._generate_client.closed:
             self._generate_client = aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(limit=0), timeout=aiohttp.ClientTimeout(total=None)
+                connector=aiohttp.TCPConnector(limit=0),
+                timeout=aiohttp.ClientTimeout(total=None),
+                # keyed engines: the router checks the key and the engines behind it need it too
+                headers=auth_headers(resolve_engine_api_key(self.args)),
             )
         return self._generate_client
 

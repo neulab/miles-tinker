@@ -21,6 +21,7 @@ import httpx
 from miles.backends.sglang_utils.sglang_config import resolve_sglang_config
 from miles.backends.sglang_utils.sglang_engine import build_server_url
 from miles.ray.specs.inference import compute_engine_pool_id
+from miles.utils.engine_auth import auth_headers, resolve_engine_api_key
 from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.lora import lora_rollout_enabled
 from miles.utils.misc import cancel_and_await_task
@@ -63,7 +64,7 @@ class ExternalEngineProvider(BaseWorkerProvider):
         return cls(
             addrs=[parse_external_engine_addr(addr) for addr in args.rollout_external_engine_addrs],
             cell_meta=compute_external_engine_cell_meta(args),
-            api_key=args.sglang_api_key,
+            api_key=resolve_engine_api_key(args),
             poll_interval_seconds=POLL_INTERVAL_SECONDS,
             down_after_failed_probes=DOWN_AFTER_FAILED_PROBES,
         )
@@ -117,7 +118,7 @@ class ExternalEngineProvider(BaseWorkerProvider):
         try:
             response = await GeneralHttpClientProvider.client().get(
                 f"{build_server_url(host=addr.host, port=addr.port)}/health",
-                headers={"Authorization": f"Bearer {self._api_key}"} if self._api_key else None,
+                headers=auth_headers(self._api_key) or None,
                 timeout=PROBE_TIMEOUT_SECONDS,
             )
             return response.status_code == 200

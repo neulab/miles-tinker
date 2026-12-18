@@ -4,6 +4,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from miles.utils.engine_auth import resolve_engine_api_key
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.backends.sglang_utils.sglang_config import resolve_sglang_config
 from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
@@ -184,4 +185,6 @@ class RolloutServer:
     @property
     @requires_lock
     def _router_api_client(self) -> SGLangRouterApiClient:
-        return SGLangRouterApiClient(router_url=f"http://{self.router_ip}:{self.router_port}")
+        return SGLangRouterApiClient(
+            router_url=f"http://{self.router_ip}:{self.router_port}", api_key=resolve_engine_api_key(self.args)
+        )

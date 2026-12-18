@@ -4,16 +4,14 @@ import logging
 
 import httpx
 
+from miles.utils.engine_auth import auth_headers
 from miles.utils.http_utils import GeneralHttpClientProvider
 
 logger = logging.getLogger(__name__)
 
 
 def _compute_headers(api_key: str | None) -> dict[str, str]:
-    return {
-        "Content-Type": "application/json; charset=utf-8",
-        "Authorization": f"Bearer {api_key}",
-    }
+    return {"Content-Type": "application/json; charset=utf-8", **auth_headers(api_key)}
 
 
 async def probe_server_healthy(server_url: str, api_key: str | None, timeout: float = 5.0) -> bool:
@@ -57,7 +55,14 @@ async def wait_server_healthy(server_url, api_key):
 
 @dataclasses.dataclass(frozen=True)
 class SGLangApiClient:
+    """One engine's HTTP API. ``api_key`` (miles.utils.engine_auth) goes out as ``Authorization: Bearer``
+    on every request: a keyed SGLang engine refuses all routes but /health and /metrics without it."""
+
     server_url: str
+    api_key: str | None = dataclasses.field(default=None, repr=False)
+
+    def _headers(self) -> dict[str, str]:
+        return auth_headers(self.api_key)
 
     async def _make_request(self, endpoint: str, payload: dict | None = None):
         """Make a POST request to the specified endpoint with the given payload.
@@ -70,7 +75,7 @@ class SGLangApiClient:
             The JSON response from the server
         """
         url = f"{self.server_url}/{endpoint}"
-        response = await GeneralHttpClientProvider.client().post(url, json=payload or {})
+        response = await GeneralHttpClientProvider.client().post(url, json=payload or {}, headers=self._headers())
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as e:
@@ -93,6 +98,7 @@ class SGLangApiClient:
         """
         response = await GeneralHttpClientProvider.client().get(
             f"{self.server_url}/health_generate",
+            headers=self._headers(),
             timeout=timeout,
         )
         response.raise_for_status()
@@ -129,6 +135,7 @@ class SGLangApiClient:
         # TODO: will be changed to `remote_instance_transfer_engine_info` when the sglang side is ready.
         response = await GeneralHttpClientProvider.client().get(
             f"{self.server_url}/get_remote_instance_transfer_engine_info",
+            headers=self._headers(),
             params={"rank": rank},
             timeout=5.0,
         )
@@ -138,6 +145,7 @@ class SGLangApiClient:
     async def get_parallelism_info(self, rank: int):
         response = await GeneralHttpClientProvider.client().get(
             f"{self.server_url}/parallelism_config",
+            headers=self._headers(),
             params={"rank": rank},
             timeout=5.0,
         )
@@ -147,6 +155,7 @@ class SGLangApiClient:
     async def get_server_info(self):
         response = await GeneralHttpClientProvider.client().get(
             f"{self.server_url}/server_info",
+            headers=self._headers(),
             timeout=5.0,
         )
         response.raise_for_status()
@@ -232,7 +241,9 @@ class SGLangApiClient:
         last_message = None
         for _ in range(60):
             try:
-                response = await GeneralHttpClientProvider.client().get(f"{self.server_url}/flush_cache")
+                response = await GeneralHttpClientProvider.client().get(
+                    f"{self.server_url}/flush_cache", headers=self._headers()
+                )
                 if response.status_code == 200:
                     break
                 last_message = response.text
@@ -246,7 +257,9 @@ class SGLangApiClient:
     async def get_weight_version(self):
         # new sglang change api from /get_weight_version to /model_info
         for endpoint in ("/model_info", "/get_weight_version"):
-            response = await GeneralHttpClientProvider.client().get(f"{self.server_url}{endpoint}")
+            response = await GeneralHttpClientProvider.client().get(
+                f"{self.server_url}{endpoint}", headers=self._headers()
+            )
             if response.status_code == 200:
                 return response.json()["weight_version"]
         response.raise_for_status()
@@ -373,13 +386,16 @@ class SGLangApiClient:
     async def pause_generation(self, mode: str = "retract"):
         response = await GeneralHttpClientProvider.client().post(
             f"{self.server_url}/pause_generation",
+            headers=self._headers(),
             json={"mode": mode},
         )
         response.raise_for_status()
         return response
 
     async def continue_generation(self):
-        response = await GeneralHttpClientProvider.client().post(f"{self.server_url}/continue_generation", json={})
+        response = await GeneralHttpClientProvider.client().post(
+            f"{self.server_url}/continue_generation", json={}, headers=self._headers()
+        )
         response.raise_for_status()
         return response
 
@@ -415,6 +431,7 @@ class SGLangApiClient:
     ):
         response = await GeneralHttpClientProvider.client().post(
             f"{self.server_url}/start_profile",
+            headers=self._headers(),
             json={
                 "output_dir": output_dir,
                 "start_step": start_step,
@@ -429,6 +446,8 @@ class SGLangApiClient:
         return response
 
     async def stop_profile(self):
-        response = await GeneralHttpClientProvider.client().post(f"{self.server_url}/stop_profile", json={})
+        response = await GeneralHttpClientProvider.client().post(
+            f"{self.server_url}/stop_profile", json={}, headers=self._headers()
+        )
         response.raise_for_status()
         return response

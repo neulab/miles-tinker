@@ -6,6 +6,7 @@ import httpx
 import sglang_router
 from packaging.version import parse
 
+from miles.utils.engine_auth import auth_headers
 from miles.utils.http_utils import GeneralHttpClientProvider
 
 logger = logging.getLogger(__name__)
@@ -20,6 +21,8 @@ def use_legacy_router_api(args) -> bool:
 @dataclasses.dataclass(frozen=True)
 class SGLangRouterApiClient:
     router_url: str
+    # a router started with the engines' key (miles.utils.engine_auth) checks it on every request
+    api_key: str | None = dataclasses.field(default=None, repr=False)
 
     async def add_worker(
         self,
@@ -33,6 +36,7 @@ class SGLangRouterApiClient:
             response = await GeneralHttpClientProvider.client().post(
                 f"{self.router_url}/add_worker?url={worker_url}",
                 timeout=ROUTER_REQUEST_TIMEOUT,
+                headers=auth_headers(self.api_key),
             )
         else:
             payload = {
@@ -45,6 +49,7 @@ class SGLangRouterApiClient:
                 f"{self.router_url}/workers",
                 json=payload,
                 timeout=ROUTER_REQUEST_TIMEOUT,
+                headers=auth_headers(self.api_key),
             )
         response.raise_for_status()
 
@@ -54,12 +59,14 @@ class SGLangRouterApiClient:
             response = await GeneralHttpClientProvider.client().post(
                 f"{self.router_url}/remove_worker?url={worker_url}",
                 timeout=ROUTER_REQUEST_TIMEOUT,
+                headers=auth_headers(self.api_key),
             )
         elif parse(sglang_router.__version__) < parse("0.3.0"):
             quoted_worker_url = quote(worker_url, safe="")
             response = await GeneralHttpClientProvider.client().delete(
                 f"{self.router_url}/workers/{quoted_worker_url}",
                 timeout=ROUTER_REQUEST_TIMEOUT,
+                headers=auth_headers(self.api_key),
             )
         else:
             try:
@@ -67,6 +74,7 @@ class SGLangRouterApiClient:
                     await GeneralHttpClientProvider.client().get(
                         f"{self.router_url}/workers",
                         timeout=ROUTER_REQUEST_TIMEOUT,
+                headers=auth_headers(self.api_key),
                     )
                 ).json()["workers"]
                 for worker in all_workers:
@@ -75,6 +83,7 @@ class SGLangRouterApiClient:
                         response = await GeneralHttpClientProvider.client().delete(
                             f"{self.router_url}/workers/{worker_id}",
                             timeout=ROUTER_REQUEST_TIMEOUT,
+                headers=auth_headers(self.api_key),
                         )
                         break
                 else:
