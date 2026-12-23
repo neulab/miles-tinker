@@ -1,6 +1,6 @@
 # Qwen3.6-35B-A3B for multi-LoRA slots (the tinker LoRA gateway, --multi-lora-n-adapters): = qwen3.6-35B-A3B.py
-# without --moe-permute-fusion, which the grouped-expert multi-LoRA adapter does not support
-# (miles/backends/megatron_utils/lora/bridge.py _validate_multi_lora_moe_support).
+# without --moe-permute-fusion (the grouped-expert multi-LoRA adapter does not support it) and without the MTP layer
+# (not trained under LoRA; lora/bridge.py drops the HF config's MTP head too).
 from model_args_utils import moe_layer_freq
 
 
@@ -44,5 +44,4 @@ def model_args() -> str:
         # qwen3.6 specific (same architecture as qwen3.5)
         "--attention-output-gate "
         "--moe-shared-expert-gate "
-        "--mtp-num-layers 1 "
     )

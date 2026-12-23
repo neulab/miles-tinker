@@ -163,6 +163,13 @@ def _setup_lora_model_via_bridge(args: Namespace) -> list:
         provider.num_layers_in_last_pipeline_stage = args.decoder_last_pipeline_num_layers
     if hasattr(provider, "dsa_attention_backend"):
         provider.dsa_attention_backend = getattr(args, "dsa_attention_backend", "megatron")
+    if getattr(provider, "mtp_num_layers", None) and not getattr(args, "enable_mtp_training", False):
+        # The HF config's MTP head (Qwen3.5 / 3.6) is built by the bridge whatever --mtp-num-layers says. Untrained
+        # (--enable-mtp-training off) it still runs on every forward: a full-vocab MTP loss over each whole sequence
+        # (58 GiB of fp32 logits for a 126k-token datum at TP2) whose auxiliary gradient flows into the trunk's
+        # adapters. LoRA never targets it and the engines do not use it: build the model without it.
+        logger.info(f"[lora] dropping the {provider.mtp_num_layers} MTP layer(s) (--enable-mtp-training is off)")
+        provider.mtp_num_layers = None
     provider.finalize()
 
     if is_multi_lora_enabled(args):
