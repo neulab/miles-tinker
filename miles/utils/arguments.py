@@ -924,13 +924,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--update-weight-transfer-mode",
-                choices=["broadcast", "p2p", "disk-delta"],
+                choices=["broadcast", "p2p", "disk-delta", "disk-lora"],
                 default="broadcast",
                 help=(
                     "The method to transfer weights to remote rollout engines during update weight. "
                     "'disk-delta' diffs each sync against a CPU snapshot of the previous one and publishes "
                     "only the changed bytes to --update-weight-disk-dir; each engine's /pull_weights applies "
-                    "them into a host-local checkpoint that the engine reloads from."
+                    "them into a host-local checkpoint that the engine reloads from. 'disk-lora' (multi-LoRA / "
+                    "the tinker LoRA gateway): each pushed adapter version is written as a PEFT directory under "
+                    "--update-weight-disk-dir and loaded by every engine with /load_lora_adapter; "
+                    "<disk dir>/current.json names the newest version all engines hold."
                 ),
             )
             parser.add_argument(
@@ -3423,6 +3426,17 @@ def miles_validate_args(args):
         assert (
             args.megatron_to_hf_mode != "bridge"
         ), f"{args.update_weight_transfer_mode} mode is not supported when use megatron-bridge"
+
+    if args.update_weight_transfer_mode == "disk-lora":
+        assert not args.colocate, "Disk-lora weight transfer serves disaggregated engines; --colocate uses CUDA IPC."
+        assert getattr(args, "multi_lora_n_adapters", 0) > 0, (
+            "--update-weight-transfer-mode=disk-lora pushes versioned adapters (multi-LoRA slots, "
+            "--multi-lora-n-adapters > 0 / --tinker-train-mode lora); the base weights never move"
+        )
+        assert args.update_weight_disk_dir, (
+            "--update-weight-transfer-mode=disk-lora requires --update-weight-disk-dir on a filesystem the "
+            "rollout engines read (they load each adapter version from it)."
+        )
 
     if args.update_weight_transfer_mode == "disk-delta":
         assert not args.colocate, (

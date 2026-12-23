@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
 
-_SUPPORTED_WEIGHT_TRANSFER_MODES = ("broadcast", "disk-delta")
+_SUPPORTED_WEIGHT_TRANSFER_MODES = ("broadcast", "disk-delta", "disk-lora")
 
 
 class ExternalEngineAddr(NamedTuple):

@@ -271,6 +271,23 @@ class SGLangApiClient:
             {"lora_name": lora_name, "config_dict": config_dict, "pinned": pinned},
         )
 
+    async def load_lora_adapter(self, lora_name: str, lora_path: str, pinned: bool = False, timeout: float = 600.0):
+        """Load a LoRA adapter from a PEFT directory the engine can read (SGLang /load_lora_adapter, an admin
+        route). Answers SGLang's JSON (``{"success": ..., "error_message": ...}``) for 200 and 400 alike, so a
+        caller can tell an already-registered name from a real failure; other statuses raise."""
+        response = await GeneralHttpClientProvider.client().post(
+            f"{self.server_url}/load_lora_adapter",
+            json={"lora_name": lora_name, "lora_path": lora_path, "pinned": pinned},
+            headers=self._headers(),
+            timeout=timeout,
+        )
+        if response.status_code not in (200, 400):
+            response.raise_for_status()
+        try:
+            return response.json()
+        except ValueError:
+            return {"success": response.status_code == 200, "error_message": response.text[:500]}
+
     async def unload_lora_adapter(self, lora_name: str):
         """Remove a served LoRA adapter by name."""
         return await self._make_request("unload_lora_adapter", {"lora_name": lora_name})

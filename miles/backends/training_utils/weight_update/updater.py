@@ -126,6 +126,9 @@ class WeightUpdater:
             begin_weight_update(
                 protocol.rollout_engines, self._hf_weight_iterator.weight_update_selector, sync_base=sync_base
             )
+        if adapters and hasattr(protocol, "set_adapter_configs"):
+            # sessionless adapter protocols (disk-lora) write the config the session path registers
+            protocol.set_adapter_configs({name: self._adapter_config(adapter) for name, adapter in adapters})
         dist.barrier(group=get_gloo_group())
 
         checksums = {name: {} for name, _ in adapters} if adapters and self.args.check_lora_weight_equal else None
@@ -177,8 +180,12 @@ class WeightUpdater:
         for lora_name, adapter in adapters:
             if lora_name in self._registered_adapters:
                 continue
-            config = self._lora_sync_config
-            if adapter is not None:
-                config = config | {"r": adapter.rank, "lora_alpha": adapter.alpha}
-            register_lora_adapter(rollout_engines, lora_name=lora_name, lora_config=config)
+            register_lora_adapter(rollout_engines, lora_name=lora_name, lora_config=self._adapter_config(adapter))
             self._registered_adapters.add(lora_name)
+
+    def _adapter_config(self, adapter) -> dict:
+        """The PEFT config of one pushed adapter: the run's LoRA sync config with the slot's own rank/alpha."""
+        config = self._lora_sync_config
+        if adapter is not None:
+            config = config | {"r": adapter.rank, "lora_alpha": adapter.alpha}
+        return config

@@ -872,6 +872,9 @@ class MegatronTrainRayActor(TrainRayActor):
             async_utils.wait_futures(
                 [async_utils.submit(client.unload_lora_adapter(lora_name)) for client in info.rollout_engines]
             )
+            retire = getattr(self.weight_updater.protocol, "retire_adapter", None)
+            if retire is not None:  # disk-lora: the version's directory goes too
+                retire(lora_name)
         dist.barrier(group=get_gloo_group())
 
     @with_logs
