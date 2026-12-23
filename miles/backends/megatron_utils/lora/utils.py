@@ -120,8 +120,9 @@ def sglang_lora_target_all_sentinel(args) -> bool:
 _marked_lora_grad_params_cache: dict[int, list] = {}
 
 
-def reduce_marked_lora_grads(model: Sequence[torch.nn.Module]) -> None:
-    """Sum partial grads of replicated LoRA params over their tagged group ("tp"|"ep"), before the DP reduce-scatter."""
+def reduce_marked_lora_grads(model: Sequence[torch.nn.Module], only: Sequence[torch.nn.Parameter] | None = None) -> None:
+    """Sum partial grads of replicated LoRA params over their tagged group ("tp"|"ep"), before the DP reduce-scatter.
+    ``only``: restrict to these parameters (one adapter slot's, at its optimizer step)."""
     from megatron.core import parallel_state as ps
 
     key = id(model[0]) if model else 0
@@ -134,6 +135,9 @@ def reduce_marked_lora_grads(model: Sequence[torch.nn.Module]) -> None:
                 if group_name is not None and param.requires_grad:
                     marked.append((param, group_name))
         _marked_lora_grad_params_cache[key] = marked
+    if only is not None:
+        keep = {id(p) for p in only}
+        marked = [(param, g) for param, g in marked if id(param) in keep]
     if not marked:
         return
     groups = {

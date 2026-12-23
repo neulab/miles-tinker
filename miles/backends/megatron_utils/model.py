@@ -666,6 +666,20 @@ def finalize_model_grads_with_empty_cache(*args, **kwargs):
     return finalize_model_grads(*args, **kwargs)
 
 
+def finalize_model_grads_keep_marked_lora_partial(*args, **kwargs):
+    """finalize_model_grads_with_empty_cache without the TP/EP SUM of marked LoRA grads.
+
+    For the command-grained multi-LoRA executor, which keeps accumulating ``main_grad`` across forward_backward
+    calls and runs this hook after every call: the DP all-reduce of the grad buffers is linear in the accumulated
+    sum (each call adds avg_dp(new grads)), but a SUM over TP/EP of an already-summed buffer counts the earlier calls
+    TP/EP-size times. The marked grads are summed once per optimizer window instead (lora.executor.optim_step)."""
+    device = torch.cuda.current_device()
+    free, total = torch.cuda.mem_get_info(device)
+    if free / total < 0.1:
+        clear_memory()
+    return finalize_model_grads(*args, **kwargs)
+
+
 def setup_train_iteration_config(args, model, optimizer, disable_optimizer):
     """Wire DDP grad/param sync hooks into the model config. Idempotent so
     command-grained callers can run it per invocation."""

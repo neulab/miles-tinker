@@ -17,12 +17,18 @@ from miles.backends.megatron_utils import tinker_perf
 from miles.backends.megatron_utils.adam_params import apply_adam_params
 from miles.backends.megatron_utils.lora.optimizer import (
     _slot_children,
+    adapter_slot_parameters,
     reset_grad_metadata_keep_grads,
     step_adapter_slots,
     zero_adapter_slot_grads,
 )
 from miles.backends.megatron_utils.lora.slots import zero_optimizer_state_for_adapter
-from miles.backends.megatron_utils.model import run_forward_backward_pass, setup_train_iteration_config
+from miles.backends.megatron_utils.lora.utils import reduce_marked_lora_grads
+from miles.backends.megatron_utils.model import (
+    finalize_model_grads_keep_marked_lora_partial,
+    run_forward_backward_pass,
+    setup_train_iteration_config,
+)
 from miles.backends.training_utils.data import get_data_iterator
 from miles.backends.training_utils.log_utils import aggregate_train_losses
 from miles.backends.training_utils.loss_hub.tinker_losses import drain_per_datum_outputs, start_per_datum_outputs
@@ -48,7 +54,9 @@ def forward_backward(
         iterator.reset()
     for model_chunk in model:
         model_chunk.train()
-    setup_train_iteration_config(args, model, optimizer, disable_optimizer=False)
+    config = setup_train_iteration_config(args, model, optimizer, disable_optimizer=False)
+    # grads accumulate across calls: the TP/EP SUM of marked LoRA grads runs once, at optim_step
+    config.finalize_model_grads_func = finalize_model_grads_keep_marked_lora_partial
     reset_grad_metadata_keep_grads(model)
 
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=unit_id)
@@ -80,6 +88,8 @@ def optim_step(
     with timer(tinker_perf.ACTOR_TRAIN_TIMER):
         for slot, adam_params in adam_params_by_slot.items():
             _apply_adam_params(optimizer, slot, adam_params)
+            # the window's partial TP/EP grads of this slot's replicated LoRA params, summed exactly once
+            reduce_marked_lora_grads(model, only=adapter_slot_parameters(model, slot))
             # batch size 1: grads step as accumulated; normalization is the client's loss weights
             grad_norms.update(
                 step_adapter_slots(

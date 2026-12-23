@@ -40,11 +40,8 @@ def validate_tinker_serve_args(args) -> None:
             args.pause_generation_mode = "retract"
     else:
         assert args.multi_lora_n_adapters > 0, "--tinker-train-mode lora requires --multi-lora-n-adapters > 0"
-        if args.tensor_model_parallel_size * args.expert_model_parallel_size > 1:
-            logger.warning(
-                "Tinker LoRA gateway with TP*EP > 1: adapter grads marked for TP/EP sum-reduction are re-summed on "
-                "every forward_backward call, so a multi-call optim window double-counts them; prefer TP=1, EP=1."
-            )
+        # TP*EP > 1: the marked TP/EP partial grads of replicated LoRA params are summed once per optim window
+        # (lora.executor.optim_step), not per forward_backward call, so multi-unit windows stay exact.
     kl_coef = float(getattr(args, "tinker_kl_coef", 0.0) or 0.0)
     assert kl_coef >= 0.0, f"--tinker-kl-coef must be >= 0, got {kl_coef}"
     if kl_coef:

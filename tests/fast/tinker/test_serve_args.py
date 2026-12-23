@@ -59,11 +59,13 @@ def test_lora_mode_requires_adapter_slots():
     arguments.validate_tinker_serve_args(_serve_args(tinker_train_mode="lora", multi_lora_n_adapters=2, lora_rank=8))
 
 
-def test_lora_mode_warns_about_tp_ep_marked_grad_double_sum(caplog):
+def test_lora_mode_takes_tp_ep_without_a_warning(caplog):
+    """The marked TP/EP LoRA grads are summed once per optim window (test_lora_marked_grad_window.py), so TP/EP > 1
+    is a supported LoRA gateway layout (the 35B: TP2 x EP8)."""
     args = _serve_args(tinker_train_mode="lora", multi_lora_n_adapters=2, lora_rank=8, tensor_model_parallel_size=2)
     with caplog.at_level("WARNING", logger="miles.utils.tinker_args"):
         arguments.validate_tinker_serve_args(args)
-    assert any("TP*EP" in message for message in caplog.messages)
+    assert not any("TP*EP" in message for message in caplog.messages)
 
 
 def test_full_mode_overrides_in_place_pausing(caplog):
