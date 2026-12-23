@@ -191,6 +191,7 @@ class UpdateLoraFromDisk(WeightTransferProtocol):
         names = sorted(self._configs)
         partial = {name: os.path.join(self.disk_dir, f".{adapter_dir_name(name)}.partial") for name in names}
         rank = dist.get_rank()
+        t_write = time.time()
         if self.is_sender:
             for name in names:
                 tensors = self._tensors.get(name) or {}
@@ -203,6 +204,7 @@ class UpdateLoraFromDisk(WeightTransferProtocol):
                 os.replace(tmp, os.path.join(partial[name], fname))
         self._tensors = {}
         dist.barrier(group=get_gloo_group())
+        self._write_s = time.time() - t_write
         if rank == 0:
             for name in names:
                 self._publish(name, partial[name])
@@ -241,12 +243,12 @@ class UpdateLoraFromDisk(WeightTransferProtocol):
         write_version_state(self._version_state_file, version, stream_version)
         self.update_weight_metrics = {
             "perf/update_weights_wire_bytes": nbytes,
-            "perf/update_weights_write_s": written - t0,
+            "perf/update_weights_write_s": getattr(self, "_write_s", 0.0),
             "perf/update_weights_load_s": time.time() - written,
         }
         logger.info(
             "[disk lora v=%d] %s: %.1f MB written in %.1fs, loaded on %d engines in %.1fs",
-            version, lora_name, nbytes / 1e6, written - t0, len(engines), time.time() - written,
+            version, lora_name, nbytes / 1e6, getattr(self, "_write_s", 0.0), len(engines), time.time() - written,
         )
 
     def retire_adapter(self, lora_name: str) -> None:
