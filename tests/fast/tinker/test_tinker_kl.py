@@ -136,3 +136,13 @@ def test_gateway_accepts_and_requires_weights_with_kl(tmp_path):
     validate_batch_payload(op, payload("ppo", False), no_kl)
     with pytest.raises(UserInputError, match="does not read"):             # mainline's rule without the KL
         validate_batch_payload(op, payload("ppo", True), no_kl)
+
+
+def test_kl_metrics_reach_the_client_as_sums():
+    """tinker 0.40's SDK splits every metric key as name:reduction when it combines chunked forward_backward results."""
+    from miles.tinker.server.encoding import forward_backward_metrics
+    outputs = [{"loss": 1.0, "logprobs": [0.0] * 3, "metrics": {"kl": 0.2, "kl_token_sum": 0.6, "kl_tokens": 3.0}},
+               {"loss": 2.0, "logprobs": [0.0] * 2, "metrics": {"kl": 0.1, "kl_token_sum": 0.2, "kl_tokens": 2.0}}]
+    m = forward_backward_metrics(outputs)
+    assert all(":" in k for k in m)
+    assert m["kl:sum"] == pytest.approx(0.3) and m["kl_tokens:sum"] == 5.0 and m["kl_token_sum:sum"] == pytest.approx(0.8)

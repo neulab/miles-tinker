@@ -303,7 +303,9 @@ def forward_backward_metrics(outputs: list[dict]) -> dict[str, float]:
             for key in _SC_WEIGHTED_METRIC_KEYS:
                 extra_sums.pop(key, None)
         for key, value in extra_sums.items():
-            metrics[key] = value
+            # the SDK combines chunked results by each key's reduction (name:reduction); per-datum metrics are summed
+            # here, so a key without one (the KL term's kl / kl_token_sum / kl_tokens) is reported as a sum
+            metrics[key if ":" in key else f"{key}:sum"] = value
     return metrics
 
 
