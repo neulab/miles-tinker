@@ -25,7 +25,7 @@ from miles.backends.training_utils.weight_update.rollout_cell_updater import cre
 from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.utils import async_utils
 from miles.utils.args.custom_view import compute_custom_function_config
-from miles.utils.disk_delta import NUM_WORKERS, checksum, make_tensor_reader, overwrite_encode
+from miles.utils.disk_delta import NUM_WORKERS, _tensor_locations, checksum, make_tensor_reader, overwrite_encode
 from miles.utils.distributed_utils import get_gloo_group
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,20 @@ _SAFETENSORS_DTYPE_BY_TORCH_DTYPE = {
 }
 
 
+_FLOAT_SAFETENSORS_DTYPES = {"F32": torch.float32, "BF16": torch.bfloat16, "F16": torch.float16}
+
+
+def checkpoint_cast(stored: str | None, emitted: str) -> torch.dtype | None:
+    """The dtype a trainer tensor is cast to before it is diffed against the checkpoint, or None. Qwen3.5 keeps e.g.
+    linear_attn.A_log / norm weights in F32 while Megatron trains and emits them in BF16; deltas patch the engines'
+    checkpoint bytes, so such float tensors are upcast (losslessly) to the checkpoint's dtype."""
+    if stored is None or stored == emitted:
+        return None
+    if stored in _FLOAT_SAFETENSORS_DTYPES and emitted in _FLOAT_SAFETENSORS_DTYPES:
+        return _FLOAT_SAFETENSORS_DTYPES[stored]
+    return None
+
+
 def _safetensors_dtype(dtype: torch.dtype) -> str:
     try:
         return _SAFETENSORS_DTYPE_BY_TORCH_DTYPE[dtype]
@@ -94,6 +108,8 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         self.delta_encoding = args.update_weight_delta_encoding
         self.checksum_algorithm = args.update_weight_delta_checksum
         self._snapshot: dict[str, np.ndarray] = {}
+        # name -> the checkpoint's dtype for tensors the trainer emits in another float dtype (checkpoint_cast)
+        self._cast: dict[str, torch.dtype] = {}
         self._baseline_captured = False
         self._snapshot_file_version = 0
         # Post-write hook: object-store-backed shared filesystems lack cross-host
@@ -136,6 +152,8 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         """Submit each tensor of the bucket to the diff/compress pool (pipelined with the gather)."""
         for name, tensor in bucket:
+            if name in getattr(self, "_cast", ()):
+                tensor = tensor.to(self._cast[name])
             flat = tensor.detach().contiguous().view(torch.uint8).reshape(-1)
             nbytes = int(flat.numel())
             if self._use_pinned and nbytes <= self._max_bytes:
@@ -193,9 +211,11 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
 
         read_hf = None
         local_error: ValueError | None = None
+        ckpt_dtypes: dict[str, str] = {}
         if self.is_sender:
             try:
                 read_hf = make_tensor_reader(self.args.hf_checkpoint)  # index the HF headers once
+                ckpt_dtypes = {k: v[3] for k, v in _tensor_locations(self.args.hf_checkpoint).items()}
             except ValueError as error:
                 local_error = error
 
@@ -205,6 +225,10 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
             assert read_hf is not None
             try:
                 for name, tensor in bucket:
+                    cast = checkpoint_cast(ckpt_dtypes.get(name), _safetensors_dtype(tensor.dtype))
+                    if cast is not None:
+                        self._cast[name] = cast
+                        tensor = tensor.to(cast)
                     try:
                         baseline = read_hf(
                             name,
@@ -243,9 +267,10 @@ class UpdateWeightFromDiskDelta(WeightTransferProtocol):
         if dist.get_rank() == 0:
             check_weight_sync_results(async_utils.wait_futures(pulls), is_lora=False)
             logger.info(
-                "[disk delta] captured baseline snapshot of %d tensors from %s",
+                "[disk delta] captured baseline snapshot of %d tensors from %s (%d cast to the checkpoint dtype)",
                 len(self._snapshot),
                 self.args.hf_checkpoint,
+                len(getattr(self, "_cast", {})),
             )
         dist.barrier(group=get_gloo_group())
 
