@@ -5,8 +5,11 @@ from urllib.parse import urlencode
 import httpx
 import pytest
 import requests
+import sglang_router
 from fastapi import Request
 
+from miles.backends.sglang_utils.sglang_api_client import WorkerType
+from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
 from miles.router import router as router_module
 from miles.router.config import MilesRouterConfig
 from miles.router.router import MilesRouter
@@ -23,6 +26,9 @@ def make_router_config(router_port: int, **overrides) -> MilesRouterConfig:
         health_check_failure_threshold=3,
         max_connections=100,
         timeout=None,
+        prefix_routing=True,
+        balance_abs_threshold=6,
+        balance_rel_threshold=1.2,
     )
     defaults.update(overrides)
     return MilesRouterConfig(**defaults)
@@ -219,6 +225,57 @@ class TestWorkerManagement:
         r = requests.get(f"{router_env.url}/list_workers", timeout=5.0)
         r.raise_for_status()
         assert r.json()["urls"] == [kept]
+
+
+class TestWorkersApi:
+    """The Miles router serves sgl-router's /workers API, so one client registers engines with either router."""
+
+    def test_a_worker_added_through_workers_is_listed_with_an_id(self, router_env: RouterEnv):
+        worker_url = "http://127.0.0.1:30021"
+        requests.post(f"{router_env.url}/workers", json={"url": worker_url}, timeout=5.0).raise_for_status()
+
+        r = requests.get(f"{router_env.url}/workers", timeout=5.0)
+        r.raise_for_status()
+
+        assert r.json()["workers"] == [{"id": "http%3A%2F%2F127.0.0.1%3A30021", "url": worker_url}]
+
+    def test_a_pd_worker_is_refused_and_not_registered(self, router_env: RouterEnv):
+        """The Miles router cannot route PD traffic, so accepting a prefill worker would misroute every request."""
+        r = requests.post(
+            f"{router_env.url}/workers", json={"url": "http://127.0.0.1:30022", "worker_type": "prefill"}, timeout=5.0
+        )
+
+        assert r.status_code == 400
+        assert router_env.router.worker_request_counts == {}
+
+    def test_adding_without_a_url_is_rejected(self, router_env: RouterEnv):
+        r = requests.post(f"{router_env.url}/workers", json={"worker_type": "regular"}, timeout=5.0)
+
+        assert r.status_code == 400
+
+    def test_deleting_an_unknown_worker_succeeds(self, router_env: RouterEnv):
+        """Teardown can race a health-check eviction, and a second removal must not error."""
+        r = requests.delete(f"{router_env.url}/workers/http%3A%2F%2F127.0.0.1%3A30023", timeout=5.0)
+
+        assert r.status_code == 200
+
+    @pytest.mark.parametrize("sglang_router_version", ["0.2.5", "0.3.1"])
+    def test_the_sglang_router_client_registers_and_removes_workers(
+        self, router_env: RouterEnv, monkeypatch: pytest.MonkeyPatch, sglang_router_version: str
+    ):
+        """Both remove paths of the shared client (by url before 0.3.0, by looked-up id after) must reach the entry."""
+        monkeypatch.setattr(sglang_router, "__version__", sglang_router_version)
+        client = SGLangRouterApiClient(router_url=router_env.url)
+        worker_url = "http://127.0.0.1:30024"
+
+        async def _register_then_remove() -> list[str]:
+            await client.add_worker(worker_url=worker_url, worker_type=WorkerType.REGULAR)
+            registered = list(router_env.router.worker_request_counts)
+            await client.remove_worker(worker_url=worker_url)
+            return registered
+
+        assert asyncio.run(_register_then_remove()) == [worker_url]
+        assert router_env.router.worker_request_counts == {}
 
 
 class TestLoadBalancing:
@@ -531,3 +588,96 @@ class TestProxyIntegration:
         r = requests.get(f"{router_env.url}/health", timeout=5.0)
         r.raise_for_status()
         assert r.json()["status"] == "ok"
+
+    def test_proxy_preserves_routed_experts_fields_and_passthrough_response(
+        self, router_env: RouterEnv, mock_worker: MockSGLangServer
+    ):
+        """Custom R3/top-K request keys pass through untouched, and build_proxy_response passes raw bytes through."""
+        requests.post(f"{router_env.url}/add_worker", params={"url": mock_worker.url}, timeout=5.0).raise_for_status()
+
+        payload = {
+            "input_ids": list(range(200)),
+            "return_logprob": True,
+            "return_routed_experts": True,
+            "routed_experts_start_len": 128,
+            "return_flat_raw_output_top_logprobs": True,
+            "return_flat_raw_top_logprobs_b64": True,
+        }
+        r = requests.post(f"{router_env.url}/generate", json=payload, timeout=10.0)
+        r.raise_for_status()
+        assert "text" in r.json()
+        assert mock_worker.request_log[0] == payload
+
+        # build_proxy_response must preserve raw bytes verbatim (no JSON decode + re-encode).
+        raw = b'{"meta_info":  {"routed_experts": "AAAA"}}'
+        resp = router_env.router.build_proxy_response(
+            {"response_body": raw, "status_code": 200, "headers": {"content-type": "application/json"}}
+        )
+        assert resp.body == raw
+        assert resp.media_type == "application/json"
+
+
+class TestPrefixRouting:
+    def test_multi_turn_continuation_sticks_to_same_worker(self, router_factory):
+        """Turn 2 extending Turn 1's tokens matches Turn 1's cached prefix block and routes to the same worker."""
+        import json
+
+        router = router_factory(prefix_routing=True, balance_abs_threshold=6, balance_rel_threshold=1.2)
+        router.worker_request_counts = {"http://w1:8000": 0, "http://w2:8000": 0}
+
+        turn1_a = list(range(1000, 1300))
+        turn1_b = list(range(5000, 5300))
+
+        h_a1 = router_module.compute_prefix_hashes(json.dumps({"input_ids": turn1_a}).encode())
+        h_b1 = router_module.compute_prefix_hashes(json.dumps({"input_ids": turn1_b}).encode())
+        w_a1 = router._use_url(h_a1)
+        w_b1 = router._use_url(h_b1)
+        assert w_a1 != w_b1
+
+        # Even if w_a1 has slightly higher load (within threshold), Turn 2 of trajectory A sticks to w_a1.
+        router.worker_request_counts[w_a1] = 3
+        router.worker_request_counts[w_b1] = 1
+        turn2_a = turn1_a + list(range(9000, 9250))
+        h_a2 = router_module.compute_prefix_hashes(json.dumps({"input_ids": turn2_a}).encode())
+        assert router._use_url(h_a2) == w_a1
+
+        # Turn 2 of trajectory B sticks to w_b1 even when w_b1 has higher load than w_a1 (within threshold).
+        router.worker_request_counts[w_a1] = 1
+        router.worker_request_counts[w_b1] = 4
+        turn2_b = turn1_b + list(range(8000, 8250))
+        h_b2 = router_module.compute_prefix_hashes(json.dumps({"input_ids": turn2_b}).encode())
+        assert router._use_url(h_b2) == w_b1
+
+    def test_overloaded_prefix_worker_spills_to_least_loaded(self, router_factory):
+        """When the cached worker exceeds both abs and rel balance thresholds, traffic spills to an idle worker."""
+        import json
+
+        router = router_factory(prefix_routing=True, balance_abs_threshold=2, balance_rel_threshold=1.2)
+        router.worker_request_counts = {"http://w1:8000": 0, "http://w2:8000": 0}
+
+        prompt = list(range(300))
+        hashes = router_module.compute_prefix_hashes(json.dumps({"input_ids": prompt}).encode())
+        first = router._use_url(hashes)
+        assert first == "http://w1:8000"
+
+        # Load w1 to 3 vs w2 at 0: (3 - 0) > 2 and 3 > 0 * 1.2 -> spill to w2.
+        router.worker_request_counts["http://w1:8000"] = 3
+        router.worker_request_counts["http://w2:8000"] = 0
+        assert router._use_url(hashes) == "http://w2:8000"
+
+    def test_removing_worker_clears_its_prefix_affinity(self, router_factory):
+        """A removed and re-registered worker must not retain stale prefix affinity from before restart."""
+        import json
+
+        router = router_factory(prefix_routing=True, balance_abs_threshold=6, balance_rel_threshold=1.2)
+        router.worker_request_counts = {"http://w1:8000": 0, "http://w2:8000": 0}
+
+        prompt = list(range(300))
+        hashes = router_module.compute_prefix_hashes(json.dumps({"input_ids": prompt}).encode())
+        assert router._use_url(hashes) == "http://w1:8000"
+
+        router._remove_worker_url("http://w1:8000")
+        router._add_worker_url("http://w1:8000")
+        router.worker_request_counts["http://w1:8000"] = 2
+        router.worker_request_counts["http://w2:8000"] = 0
+        assert router._use_url(hashes) == "http://w2:8000"

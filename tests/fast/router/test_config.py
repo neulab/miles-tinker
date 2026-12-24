@@ -14,9 +14,6 @@ def _make_args(**overrides) -> Namespace:
         miles_router_timeout=None,
         rollout_health_check_interval=10.0,
         miles_router_health_check_failure_threshold=3,
-        sglang_server_concurrency=64,
-        rollout_num_gpus=8,
-        rollout_num_gpus_per_engine=2,
     )
     defaults.update(overrides)
     return Namespace(**defaults)
@@ -24,14 +21,14 @@ def _make_args(**overrides) -> Namespace:
 
 class TestComputeMilesRouterConfig:
     def test_explicit_max_connections_wins(self):
-        """--miles-router-max-connections overrides the derived value."""
+        """--miles-router-max-connections is the router client's connection cap."""
         config = compute_miles_router_config(_make_args(miles_router_max_connections=42), host="10.0.0.1", port=1234)
         assert config.max_connections == 42
 
-    def test_max_connections_derived_from_engine_capacity(self):
-        """Without an override, capacity is concurrency * num engines."""
+    def test_max_connections_unset_leaves_the_client_uncapped(self):
+        """Without the flag the cap is None, not derived from an engine count that changes under elastic scaling."""
         config = compute_miles_router_config(_make_args(), host="10.0.0.1", port=1234)
-        assert config.max_connections == 64 * 8 // 2
+        assert config.max_connections is None
 
     def test_remaining_fields_are_copied_from_args(self):
         """Host, port, timeout, and health check settings map one-to-one."""
@@ -55,6 +52,22 @@ class TestComputeMilesRouterConfig:
         )
         assert config.health_check_failure_threshold == 7
 
+    def test_prefix_routing_and_balance_thresholds_are_forwarded(self):
+        """Router balance thresholds and policy-derived prefix routing map from args into MilesRouterConfig."""
+        config = compute_miles_router_config(
+            _make_args(
+                router_args={"policy": "round_robin", "balance_abs_threshold": 6, "balance_rel_threshold": 1.2},
+            ),
+            host="10.0.0.1",
+            port=1234,
+        )
+        assert config.prefix_routing is False
+        assert config.balance_abs_threshold == 6
+        assert config.balance_rel_threshold == 1.2
+
+        default_config = compute_miles_router_config(_make_args(), host="10.0.0.1", port=1234)
+        assert default_config.prefix_routing is True
+
 
 _COMPLETE_CONFIG_KWARGS = dict(
     host="127.0.0.1",
@@ -63,6 +76,9 @@ _COMPLETE_CONFIG_KWARGS = dict(
     timeout=5.0,
     health_check_interval=1.0,
     health_check_failure_threshold=3,
+    prefix_routing=True,
+    balance_abs_threshold=6,
+    balance_rel_threshold=1.2,
 )
 
 

@@ -16,7 +16,9 @@ growing a branch:
   target         (var, label, default description) echoed so a launch says
                  which endpoint/environment it will actually use
   sdk_min_version  optional; the floor the extra in setup.py declares,
-                 enforced by preflight_sdk
+                   enforced by preflight_sdk
+  env_defaults     optional; provider runtime selectors forwarded with a safe
+                   default while still allowing an explicit environment value
 """
 
 import importlib
@@ -63,13 +65,41 @@ PROVIDER_CREDENTIALS = {
         "file_env_var": "MODAL_CONFIG_PATH",
         "arg_attr": "modal_config_file",
         "default_path": "~/.modal.toml",
-        "provision_hint": "uv tool install modal && modal token new  # writes ~/.modal.toml",
+        "provision_hint": "uv tool install 'modal>=1.5.5' && modal token new  # writes ~/.modal.toml",
         "sdk": "modal",
-        "sdk_hint": "pip install modal",
+        "sdk_hint": "pip install -e '<miles>[modal]'",
+        "sdk_min_version": "1.5.5",
+        # Modal SDK >=1.5.5 selects Sandbox V2 through this public switch while
+        # Harbor continues to call the documented Sandbox.create.aio API.
+        "env_defaults": {"MODAL_SANDBOX_V2": "1"},
         "forward": ("MODAL_PROFILE", "MODAL_ENVIRONMENT", "OPENENV_MODAL_APP"),
         "target": ("MODAL_ENVIRONMENT", "workspace environment", "the profile's default"),
     },
+    "novita": {
+        "provider": "Novita",
+        "key_env_vars": ("NOVITA_API_KEY",),
+        "file_env_var": "NOVITA_API_KEY_FILE",
+        "arg_attr": "novita_api_key_file",
+        "default_path": "~/.config/novita/api_key",
+        "provision_hint": "mkdir -p ~/.config/novita && echo <key> > ~/.config/novita/api_key",
+        "sdk": "novita_sandbox",
+        "sdk_hint": "pip install -e '<miles>[novita]'",
+        "sdk_min_version": "2.0.7",
+        # region (NOVITA_DOMAIN) and endpoint overrides, read by the SDK itself
+        "forward": ("NOVITA_DOMAIN", "NOVITA_API_URL", "NOVITA_SANDBOX_URL"),
+        "target": ("NOVITA_DOMAIN", "region domain", "us-phx-1.sandbox.novita.ai (default)"),
+    },
 }
+
+# platforms that serve another provider's API
+PROVIDER_ALIASES = {
+    "agentenv": "e2b",  # AgentENV serves the E2B API
+}
+
+
+def resolve_provider(name: str) -> str:
+    """The `PROVIDER_CREDENTIALS` key *name* selects, following `PROVIDER_ALIASES`."""
+    return PROVIDER_ALIASES.get(name, name)
 
 
 def forward_address(env: dict[str, str], var: str, value: str) -> None:
@@ -94,6 +124,24 @@ def forward_address(env: dict[str, str], var: str, value: str) -> None:
     env[var] = value
 
 
+def _key_file_has_value(path: Path) -> bool:
+    try:
+        return bool(path.read_text(encoding="utf-8").strip())
+    except OSError:
+        return False
+
+
+def credential_available(spec: dict, *, arg_path: str = "") -> bool:
+    """Whether either supply this provider accepts is in place on this machine.
+
+    ``sandbox_key_supply`` raises on the same condition; a caller that needs to
+    decide rather than fail asks this.
+    """
+    if _key_file_has_value(Path(arg_path or spec["default_path"]).expanduser()):
+        return True
+    return all(os.environ.get(var, "").strip() for var in spec["key_env_vars"])
+
+
 def sandbox_key_supply(
     env: dict[str, str],
     *,
@@ -112,10 +160,7 @@ def sandbox_key_supply(
     echoes into driver logs and ray persists in job metadata, all in
     plaintext."""
     key_file = Path(arg_path or default_path).expanduser()
-    try:
-        key_present = bool(key_file.read_text(encoding="utf-8").strip())
-    except OSError:
-        key_present = False
+    key_present = _key_file_has_value(key_file)
     # Either supply is fine; neither is fully verifiable from here (the
     # launcher cannot probe worker nodes), so echo which one is in effect.
     # A provider whose credential is several variables (Modal's token pair) is
@@ -168,7 +213,8 @@ def preflight_sdk(module: str, install_hint: str, min_version: str | None = None
         return
     try:
         # Looking the distribution up by the module name assumes the two match,
-        # which holds for every backend that sets a floor today (e2b).
+        # which holds for every backend that sets a floor today (e2b, modal, and
+        # novita_sandbox, whose dist-info is found under the module name too).
         installed = importlib.metadata.version(module)
     except importlib.metadata.PackageNotFoundError:
         # Importable but no dist-info (a vendored copy): the version cannot be
@@ -217,3 +263,27 @@ def resolve_provider_api_key(env_var: str, file_env_var: str, default_path: str)
     if not key:
         raise RuntimeError(f"no API key: {env_var} is unset and {key_file} is missing or empty")
     return key
+
+
+def provision_provider(env: dict[str, str], spec: dict, *, arg_path: str = "") -> None:
+    """One provider's whole launcher-side provisioning, from its PROVIDER_CREDENTIALS spec:
+    key supply (the file's path, never the value), SDK preflight, forwarding the
+    address-like vars by value, and echoing which endpoint is in effect."""
+    sandbox_key_supply(
+        env,
+        provider=spec["provider"],
+        key_env_vars=spec["key_env_vars"],
+        file_env_var=spec["file_env_var"],
+        arg_path=arg_path,
+        default_path=spec["default_path"],
+        provision_hint=spec["provision_hint"],
+    )
+    preflight_sdk(spec["sdk"], spec["sdk_hint"], spec.get("sdk_min_version"))
+    for var, default in spec.get("env_defaults", {}).items():
+        forward_address(env, var, os.environ.get(var, "").strip() or default)
+    for var in spec["forward"]:
+        if value := os.environ.get(var, "").strip():
+            forward_address(env, var, value)
+    if spec["target"]:
+        var, label, default_desc = spec["target"]
+        print(f"{spec['provider']} {label}: {env.get(var, default_desc)}", flush=True)

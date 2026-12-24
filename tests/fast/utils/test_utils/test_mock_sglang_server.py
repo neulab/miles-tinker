@@ -45,23 +45,23 @@ class TestProcessResultMetaInfo:
         assert ProcessResultMetaInfo(weight_version="v1").to_dict() == {"weight_version": "v1"}
 
     def test_to_dict_partial_fields(self):
-        assert ProcessResultMetaInfo(weight_version="v1", spec_accept_token_num=10).to_dict() == {
+        assert ProcessResultMetaInfo(weight_version="v1", spec_num_correct_drafts=10).to_dict() == {
             "weight_version": "v1",
-            "spec_accept_token_num": 10,
+            "spec_num_correct_drafts": 10,
         }
 
     def test_to_dict_all_fields(self):
         assert ProcessResultMetaInfo(
             weight_version="v1",
             routed_experts="abc",
-            spec_accept_token_num=10,
-            spec_draft_token_num=15,
+            spec_num_correct_drafts=10,
+            spec_num_proposed_drafts=15,
             spec_verify_ct=3,
         ).to_dict() == {
             "weight_version": "v1",
             "routed_experts": "abc",
-            "spec_accept_token_num": 10,
-            "spec_draft_token_num": 15,
+            "spec_num_correct_drafts": 10,
+            "spec_num_proposed_drafts": 15,
             "spec_verify_ct": 3,
         }
 
@@ -193,8 +193,8 @@ class TestGenerateEndpoint:
                 meta_info=ProcessResultMetaInfo(
                     weight_version="v2.0",
                     routed_experts="encoded_data",
-                    spec_accept_token_num=10,
-                    spec_draft_token_num=15,
+                    spec_num_correct_drafts=10,
+                    spec_num_proposed_drafts=15,
                     spec_verify_ct=3,
                 ),
             )
@@ -216,11 +216,27 @@ class TestGenerateEndpoint:
                     "output_token_logprobs": [[-0.0, 562]],
                     "weight_version": "v2.0",
                     "routed_experts": "encoded_data",
-                    "spec_accept_token_num": 10,
-                    "spec_draft_token_num": 15,
+                    "spec_num_correct_drafts": 10,
+                    "spec_num_proposed_drafts": 15,
                     "spec_verify_ct": 3,
                 },
             }
+
+    def test_generate_forwards_prefill_weight_version_spans_in_meta_info(self):
+        """Prompt KV version spans set on the process result reach the generate meta_info verbatim."""
+        spans = [{"version": "1", "start": 0, "end": 2}, {"version": "2", "start": 2, "end": 3}]
+
+        def process_fn(_: str) -> ProcessResult:
+            return ProcessResult(text="ok", meta_info=ProcessResultMetaInfo(prefill_weight_versions=spans))
+
+        with with_mock_server(process_fn=process_fn) as server:
+            response = requests.post(
+                f"{server.url}/generate",
+                json={"input_ids": [1, 2, 3], "sampling_params": {}, "return_logprob": True},
+                timeout=5.0,
+            )
+
+        assert response.json()["meta_info"]["prefill_weight_versions"] == spans
 
     def test_finish_reason_length(self):
         def process_fn(_: str) -> ProcessResult:
@@ -300,6 +316,24 @@ class TestChatCompletionsEndpoint:
         assert meta_info["weight_versions"] == spans
         assert "weight_version" not in meta_info
         assert meta_info["completion_tokens"] == len(meta_info["output_token_logprobs"])
+
+    def test_chat_completions_forwards_prefill_weight_version_spans_in_meta_info(self):
+        """Prompt KV version spans set on the process result reach the chat choice's meta_info verbatim."""
+        spans = [{"version": "1", "start": 0, "end": 5}, {"version": "2", "start": 5, "end": 9}]
+
+        def process_fn(_: str) -> ProcessResult:
+            return ProcessResult(text="one", meta_info=ProcessResultMetaInfo(prefill_weight_versions=spans))
+
+        with with_mock_server(process_fn=process_fn) as server:
+            response = requests.post(
+                f"{server.url}/v1/chat/completions",
+                json={"model": "test", "messages": [{"role": "user", "content": "count"}]},
+                timeout=5.0,
+            )
+            meta_info = response.json()["choices"][0]["meta_info"]
+
+        assert meta_info["prefill_weight_versions"] == spans
+        assert "weight_versions" not in meta_info
 
     def test_with_tool_calls(self):
         tool_call_response = 'Let me check for you.\n<tool_call>\n{"name": "get_year", "arguments": {}}\n</tool_call>'

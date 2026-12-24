@@ -4,7 +4,6 @@ from miles.utils.pydantic_utils import FrozenStrictBaseModel
 class CellAddrInfo(FrozenStrictBaseModel):
     server_url: str
     bootstrap_port: int | None
-    # None for an attached external engine, which has no launch gate
     gate_url: str | None
 
 
@@ -25,8 +24,12 @@ class StateServing(FrozenStrictBaseModel):
     addr_info: CellAddrInfo
 
 
+class StateErrored(FrozenStrictBaseModel):
+    addr_info: CellAddrInfo
+
+
 class StateDisposed(FrozenStrictBaseModel):
     pass
 
 
-CellState = StateUninitialized | StateInitializing | StatePendingWeights | StateServing | StateDisposed
+CellState = StateUninitialized | StateInitializing | StatePendingWeights | StateServing | StateErrored | StateDisposed
