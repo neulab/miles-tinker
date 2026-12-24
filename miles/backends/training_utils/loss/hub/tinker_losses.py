@@ -3,6 +3,9 @@
 Client loss inputs carry normalization; the trainer accumulates raw sums.
 The SDK represents custom-loss gradients as `weights = -dL/dlogprob` with `cross_entropy`.
 Per-datum outputs are gathered across the CP group; the loss stays a local-shard sum.
+
+Full fine-tuning can add a KL penalty to the starting weights to every loss but cross_entropy
+(--tinker-kl-coef, ``_kl_to_reference``).
 """
 
 from argparse import Namespace
@@ -136,6 +139,63 @@ def _gather_per_datum_outputs(
     return results
 
 
+def _kl_to_reference(
+    args: Namespace,
+    batch: RolloutBatch,
+    log_probs: list[torch.Tensor],
+    per_datum_losses: list[torch.Tensor],
+    per_datum_metrics: list[dict[str, torch.Tensor]] | None = None,
+) -> tuple[list[torch.Tensor], list[dict[str, torch.Tensor]] | None]:
+    """--tinker-kl-coef: add ``coef * sum_t w_t * KL_t(policy || reference)`` to each datum's loss.
+
+    ``ref_log_probs`` are the starting weights' logprobs of the same tokens, scored by the trainer just
+    before this pass (full/reference.py), so they are this CP rank's shard like ``log_probs``. KL_t is
+    ``compute_approx_kl`` with ``--tinker-kl-type`` (default ``low_var_kl``). The per-token weights w_t are
+    the datum's ``loss_fn_inputs["weights"]`` (full-length client vectors, sliced to the shard): the
+    normalization the client folded into the advantages, 0 on untrained tokens, so the penalty is reduced
+    like the policy-gradient term (miles: ``pg + kl_coef * sum_of_sample_mean(kl)``). A request without
+    weights is refused (a silently skipped penalty would train another objective).
+
+    Per-datum metrics (summed over CP ranks with the outputs): ``kl`` = sum_t w_t KL_t, ``kl_token_sum``
+    and ``kl_tokens`` = the plain KL sum and the count of trained tokens; merged into existing metrics.
+    """
+    coef = float(getattr(args, "tinker_kl_coef", 0.0) or 0.0)
+    reference = batch.get("ref_log_probs")
+    if not coef or reference is None:
+        return per_datum_losses, per_datum_metrics
+    if batch.get("loss_weights") is None:
+        raise ValueError(
+            "--tinker-kl-coef > 0 needs loss_fn_inputs['weights'] on every datum: the per-token weights that "
+            "reduce the KL penalty like the policy-gradient term (the client's normalization, 0 on untrained tokens)"
+        )
+    kl_type = getattr(args, "tinker_kl_type", "low_var_kl") or "low_var_kl"
+    out, metrics = [], []
+    for i, (loss, log_prob, ref_log_prob, weights, mask) in enumerate(
+        zip(
+            per_datum_losses,
+            log_probs,
+            reference,
+            _local_response_values(args, batch, batch["loss_weights"]),
+            _local_response_masks(args, batch, log_probs),
+            strict=True,
+        )
+    ):
+        kl = compute_approx_kl(log_prob, _as_tensor_like(ref_log_prob, log_prob).detach(), kl_loss_type=kl_type)
+        kl = torch.nan_to_num(kl, nan=0.0, posinf=0.0, neginf=0.0) * mask
+        w = _as_tensor_like(weights, kl) * mask
+        weighted = (w * kl).sum()
+        out.append(loss + coef * weighted)
+        trained = w != 0
+        m = dict(per_datum_metrics[i]) if per_datum_metrics else {}
+        m.update(
+            kl=weighted.detach(),
+            kl_token_sum=torch.where(trained, kl, kl.new_zeros(())).sum().detach(),
+            kl_tokens=trained.sum().to(kl.dtype),
+        )
+        metrics.append(m)
+    return out, metrics
+
+
 def _sum_loss_and_outputs(
     args: Namespace,
     batch: RolloutBatch,
@@ -188,7 +248,8 @@ def importance_sampling_loss_function(
     ):
         ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
         per_datum_losses.append(-(ratio * _as_tensor_like(advantage, log_prob) * mask).sum())
-    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
+    per_datum_losses, kl_metrics = _kl_to_reference(args, batch, log_probs, per_datum_losses)
+    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses, per_datum_metrics=kl_metrics)
 
 
 def ppo_loss_function(
@@ -213,7 +274,8 @@ def ppo_loss_function(
         advantages = _as_tensor_like(advantage, log_prob)
         objective = torch.minimum(ratio * advantages, torch.clamp(ratio, clip_low, clip_high) * advantages)
         per_datum_losses.append(-(objective * mask).sum())
-    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
+    per_datum_losses, kl_metrics = _kl_to_reference(args, batch, log_probs, per_datum_losses)
+    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses, per_datum_metrics=kl_metrics)
 
 
 def cispo_loss_function(
@@ -237,7 +299,8 @@ def cispo_loss_function(
         ratio = torch.exp(log_prob - _as_tensor_like(sampling_log_prob, log_prob))
         coefficient = torch.clamp(ratio, clip_low, clip_high).detach()
         per_datum_losses.append(-(coefficient * log_prob * _as_tensor_like(advantage, log_prob) * mask).sum())
-    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
+    per_datum_losses, kl_metrics = _kl_to_reference(args, batch, log_probs, per_datum_losses)
+    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses, per_datum_metrics=kl_metrics)
 
 
 def dro_loss_function(
@@ -260,7 +323,8 @@ def dro_loss_function(
         divergence = log_prob - _as_tensor_like(sampling_log_prob, log_prob)
         objective = log_prob * _as_tensor_like(advantage, log_prob) - 0.5 * beta * divergence**2
         per_datum_losses.append(-(objective * mask).sum())
-    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses)
+    per_datum_losses, kl_metrics = _kl_to_reference(args, batch, log_probs, per_datum_losses)
+    return _sum_loss_and_outputs(args, batch, logits, log_probs, per_datum_losses, per_datum_metrics=kl_metrics)
 
 
 def score_centering_loss_function(
@@ -474,6 +538,9 @@ def score_centering_loss_function(
                 }
             )
 
+        per_datum_losses, per_datum_metrics = _kl_to_reference(
+            args, batch, log_probs, per_datum_losses, per_datum_metrics
+        )
         return _sum_loss_and_outputs(
             args, batch, logits, log_probs, per_datum_losses, per_datum_metrics=per_datum_metrics
         )
@@ -563,6 +630,9 @@ def score_centering_loss_function(
             }
         )
 
+    per_datum_losses, per_datum_metrics = _kl_to_reference(
+        args, batch, log_probs, per_datum_losses, per_datum_metrics
+    )
     return _sum_loss_and_outputs(
         args, batch, logits, log_probs, per_datum_losses, per_datum_metrics=per_datum_metrics
     )

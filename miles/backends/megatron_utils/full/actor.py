@@ -9,14 +9,36 @@ from contextlib import ExitStack
 
 from miles.backends.megatron_utils.actor import MegatronTrainRayActor
 from miles.backends.megatron_utils.full import model as full_model
+from miles.backends.megatron_utils.full.reference import ReferencePolicy
 from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir
-from miles.backends.training_utils.data.rollout import get_rollout_data
+from miles.backends.training_utils.data.rollout import get_data_iterator, get_rollout_data
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.utils.object_store import StoreObjectRef
 from miles.utils.tracking_utils.structured_log import with_logs
 
 
 class FullTinkerTrainRayActor(MegatronTrainRayActor):
+    _tinker_reference: ReferencePolicy | None = None
+
+    def _load_auxiliary_checkpoints(self) -> None:
+        super()._load_auxiliary_checkpoints()
+        # --tinker-kl-coef: keep the starting weights as the KL reference (full/reference.py)
+        if float(getattr(self.args, "tinker_kl_coef", 0.0) or 0.0) > 0.0:
+            self._tinker_reference = ReferencePolicy(
+                self.weights_backuper, set_active_tag=lambda tag: setattr(self, "_active_model_tag", tag)
+            )
+
+    def _add_reference_log_probs(self, batch_id: int, rollout_data) -> None:
+        """Score the batch with the starting weights into rollout_data["ref_log_probs"] (the KL term's input)."""
+
+        def score() -> dict:
+            data_iterator, num_microbatches = get_data_iterator(self.args, self.model, rollout_data)
+            return self._compute_log_prob(data_iterator, num_microbatches, rollout_id=batch_id, store_prefix="ref_")
+
+        outputs = self._tinker_reference.score(score)
+        if "ref_log_probs" in outputs:  # stages without the LM head score nothing
+            rollout_data["ref_log_probs"] = outputs["ref_log_probs"]
+
     @with_logs
     def forward_backward(self, batch_id: int, rollout_data_ref: StoreObjectRef) -> dict:
         return self._run_batch(batch_id, rollout_data_ref, forward_only=False)
@@ -37,6 +59,8 @@ class FullTinkerTrainRayActor(MegatronTrainRayActor):
                 token_space_processor=self.token_space_processor,
             )
             stack.enter_context(store_get_result)
+            if self._tinker_reference is not None and not forward_only:
+                self._add_reference_log_probs(batch_id, rollout_data)
             result = full_model.forward_backward(
                 self.args,
                 batch_id,
@@ -53,7 +77,11 @@ class FullTinkerTrainRayActor(MegatronTrainRayActor):
     def optim_step(self, adam_params_by_slot: dict[int, dict]) -> dict[int, dict]:
         self._heartbeat.bump()
         ((slot, adam_params),) = adam_params_by_slot.items()  # full fine-tuning serves a single model
-        return {slot: full_model.optim_step(self.args, self.model, self.optimizer, adam_params)}
+        metrics = full_model.optim_step(self.args, self.model, self.optimizer, adam_params)
+        if self._tinker_reference is not None:
+            self._tinker_reference.weights_changed()
+            metrics.update(self._tinker_reference.pop_window_metrics())
+        return {slot: metrics}
 
     @with_logs
     def load_slot(self, slot: int, rank: int, alpha: float, source: dict | None = None) -> dict | None:
@@ -63,6 +91,8 @@ class FullTinkerTrainRayActor(MegatronTrainRayActor):
             full_model.reset_to_base(self.args, self.model, self.optimizer)
         else:
             full_model.load_state(self.args, self.model, self.optimizer, source["path"], source["load_optimizer"])
+        if self._tinker_reference is not None:
+            self._tinker_reference.weights_changed()
         return None
 
     @with_logs

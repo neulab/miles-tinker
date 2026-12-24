@@ -56,6 +56,23 @@ class TinkerConfig(BaseConfig):
         int | None,
         Arg(help="Limit gateway generation to this context, leaving engine-only prompt and speculative padding."),
     ] = None
+    tinker_kl_coef: A[
+        float,
+        Arg(
+            help="Full fine-tuning: add tinker-kl-coef * sum_t w_t * KL_t(policy || starting weights) to every loss but "
+            "cross_entropy, w_t the datum's loss_fn_inputs weights (the client's per-token normalization, 0 on untrained "
+            "tokens; required when > 0). The starting weights stay in pinned CPU memory and are swapped in for one "
+            "forward-only pass per forward_backward. Per-datum metrics kl, kl_token_sum, kl_tokens; kl_ref/* per "
+            "optim step. 0 disables (default: 0)"
+        ),
+    ] = 0.0
+    tinker_kl_type: A[
+        str,
+        Arg(
+            choices=["k1", "k2", "k3", "low_var_kl"],
+            help="KL estimator for --tinker-kl-coef, miles' compute_approx_kl (default: low_var_kl)",
+        ),
+    ] = "low_var_kl"
     tinker_max_tokens_per_datum: A[
         int | None,
         Arg(help="Optional cap on tokens (model_input + target) of one Datum (default: model/trainer limit)"),

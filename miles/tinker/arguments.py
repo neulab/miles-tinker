@@ -85,6 +85,15 @@ def _configure_full_fine_tuning(args) -> None:
 
 def validate_tinker_args(args):
     """Checks on the final arguments; preprocessing runs before --custom-config-path is merged."""
+    kl_coef = float(getattr(args, "tinker_kl_coef", 0.0) or 0.0)
+    assert kl_coef >= 0.0, f"--tinker-kl-coef must be >= 0, got {kl_coef}"
+    if kl_coef:
+        assert getattr(args, "tinker_train_mode", "lora") == "full", (
+            "--tinker-kl-coef needs --tinker-train-mode full: the reference is the starting base weights "
+            "(a LoRA slot's reference would be the base model with the adapter off)"
+        )
+        assert getattr(args, "train_backend", "megatron") == "megatron", "--tinker-kl-coef is implemented for Megatron"
+        logger.info(f"Tinker KL penalty to the starting weights: coef={kl_coef} type={args.tinker_kl_type}")
     # --save-interval and the other save-loop flags already require --save in miles_validate_args
     for flag, value in (("--save", args.save), ("--save-hf", args.save_hf)):
         assert value is None, f"Tinker does not support {flag}; checkpoints are saved through the Tinker API"
