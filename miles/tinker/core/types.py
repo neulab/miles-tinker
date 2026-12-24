@@ -77,6 +77,9 @@ class GatewayConfig:
     trains_attn: bool = True
     trains_mlp: bool = True
     trains_unembed: bool = False
+    # --tinker-kl-coef: the KL term to the starting weights reduces by loss_fn_inputs["weights"], which every loss but
+    # cross_entropy then reads (and requires)
+    kl_coef: float = 0.0
     # download URLs are built from it; None: from the URL each request arrived at, wrong behind an ingress
     public_url: str | None = None
     lease_timeout_s: float = 300.0  # sessions stale beyond this lose their sampling, models, and slots

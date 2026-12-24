@@ -36,6 +36,8 @@ def validate_batch_payload(op: CommandOp, payload: dict, config: GatewayConfig) 
     required_inputs = LOSS_FN_INPUTS.get(payload["loss_fn"])
     if required_inputs is None:
         raise UserInputError(f"unknown loss_fn {payload['loss_fn']!r}; known: {sorted(LOSS_FN_INPUTS)}")
+    if config.kl_coef and payload["loss_fn"] != "cross_entropy" and "weights" not in required_inputs:
+        required_inputs = (*required_inputs, "weights")   # --tinker-kl-coef: the KL term reads them
     loss_fn_config = payload.get("loss_fn_config")
     if loss_fn_config is not None:
         if not isinstance(loss_fn_config, dict):

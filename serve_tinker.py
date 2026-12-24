@@ -173,6 +173,7 @@ async def serve(args, *, disposer: Disposer):
         trains_attn="attn" in args.tinker_lora_groups,
         trains_mlp="mlp" in args.tinker_lora_groups,
         trains_unembed="unembed" in args.tinker_lora_groups,
+        kl_coef=float(getattr(args, "tinker_kl_coef", 0.0) or 0.0),
         lease_timeout_s=args.tinker_lease_timeout_s,
         batch_token_budget=args.tinker_unit_token_budget,
         coalesce_wait_s=args.tinker_coalesce_wait_s,

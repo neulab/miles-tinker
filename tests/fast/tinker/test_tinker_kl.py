@@ -114,3 +114,25 @@ def test_kl_flags_validated():
                            train_backend="megatron", save=None, save_hf=None, tinker_checkpoint_root="/x")
     with pytest.raises(AssertionError, match="full"):
         validate_tinker_args(args)
+
+
+def test_gateway_accepts_and_requires_weights_with_kl(tmp_path):
+    from miles.tinker.core.input_validation import validate_batch_payload
+    from miles.tinker.core.types import CommandOp, UserInputError
+    from tests.fast.tinker.harness import make_config
+
+    def payload(loss_fn, with_weights):
+        d = {"tokens": [1, 2, 3, 4], "target_tokens": [2, 3, 4], "target_len": 3,
+             "sampling_logprobs": [-0.1] * 3, "advantages": [1.0] * 3}
+        if with_weights:
+            d["weights"] = [1.0 / 3] * 3
+        return {"loss_fn": loss_fn, "datums": [d]}
+
+    op = CommandOp.FORWARD_BACKWARD
+    with_kl, no_kl = make_config(tmp_path, kl_coef=0.01), make_config(tmp_path)
+    validate_batch_payload(op, payload("ppo", True), with_kl)               # read
+    with pytest.raises(UserInputError, match="needs loss_fn_inputs"):      # required: the KL reduces by them
+        validate_batch_payload(op, payload("ppo", False), with_kl)
+    validate_batch_payload(op, payload("ppo", False), no_kl)
+    with pytest.raises(UserInputError, match="does not read"):             # mainline's rule without the KL
+        validate_batch_payload(op, payload("ppo", True), no_kl)
