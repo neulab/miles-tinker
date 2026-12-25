@@ -545,6 +545,8 @@ def run_forward_backward_pass(
             allgather_cp=args.allgather_cp,
         )
 
+        if "loss_fn" in batch:
+            batch["forward_only"] = forward_only
         if "adapter_token_counts" in batch:
             assert adapter_slots is not None, "a multi-LoRA micro-batch is routed by the model's AdapterSlots"
             adapter_slots.route_tokens(batch["adapter_token_counts"])

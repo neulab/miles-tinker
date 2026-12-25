@@ -246,7 +246,7 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
 
 def _trainer_worker_class(config: TrainerConfig) -> str:
     """The Tinker gateway trains through a per-mode actor; every other run uses the backend's actor."""
-    if config.trainer_role == ACTOR_ROLE:
+    if config.trainer_role == ACTOR_ROLE or config.tinker_model_role == "critic":
         tinker_train_mode = getattr(config, "tinker_train_mode", None)
         if config.train_backend == "megatron":
             if tinker_train_mode == "full":

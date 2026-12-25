@@ -1,11 +1,16 @@
 """JSON decoding validates datum inputs and renders SDK result shapes."""
 
+import numpy as np
 import pyrage
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from miles.tinker.core.types import UserInputError
+from tests.fast.tinker.harness import make_config
+
+from miles.tinker.core.input_validation import validate_batch_payload
+from miles.tinker.core.model_queue import PendingRequest
+from miles.tinker.core.types import Command, CommandOp, UserInputError
 from miles.tinker.server.encoding import (
     assert_installed_sdk_version,
     build_datum,
@@ -213,3 +218,98 @@ def test_bad_age_recipients_are_refused_at_decode(recipients, error):
     accepted = [_RECIPIENT] * 9 + [_SSH_RECIPIENT]
     _, decoded = decode_command("save_weights_external", payload | {"age_encryption_recipients": accepted})
     assert "validation_error" not in decoded and decoded["age_encryption_recipients"] == accepted
+
+
+def test_hl_gauss_uses_targets_only_for_training(tmp_path):
+    cfg = make_config(tmp_path, model_role="critic", critic_num_bins=101, train_mode="full", n_slots=1)
+    options = {"critic_loss": "hl_gauss", "vmin": -0.1, "vmax": 1.1}
+    row = build_datum([1, 2], {"target_tokens": [2, 3]}, 0)
+    labeled = dict(row, weights=[0.0, 1.0], returns=[-2.0, 0.25])
+
+    def validate(op, datum, **changes):
+        payload = dict(datums=[datum], loss_fn="ppo", loss_fn_config=options | changes)
+        validate_batch_payload(op, payload, cfg)
+
+    validate(CommandOp.FORWARD_ONLY, row)
+    with pytest.raises(UserInputError, match="does not read"):
+        validate(CommandOp.FORWARD_ONLY, labeled)
+
+    op = CommandOp.FORWARD_BACKWARD
+    validate(op, labeled, sigma=0.01)
+    invalid = [dict(sigma=0), dict(sigma=float("nan")), dict(vmin=2), dict(value_clip=0.2), dict(critic_loss="bce")]
+    for change in invalid:
+        with pytest.raises(UserInputError):
+            validate(op, labeled, **change)
+    for datum in (row, dict(labeled, returns=[0, 2])):
+        with pytest.raises(UserInputError):
+            validate(op, datum)
+
+
+def test_lm_critic_validates_prediction_tokens(tmp_path):
+    cfg = make_config(tmp_path, model_role="critic", critic_head="lm", train_mode="full", n_slots=1)
+    row = build_datum([1, 2], {"target_tokens": [2, 3]}, 0)
+    options = dict(critic_loss="bce", negative_token_id=0, positive_token_id=16.0)
+    payload = dict(datums=[row], loss_fn="ppo", loss_fn_config=options)
+    validate_batch_payload(CommandOp.FORWARD_ONLY, payload, cfg)
+    for invalid in (0, -1, True, 0.5, "16", float("nan"), cfg.vocab_size):
+        with pytest.raises(UserInputError):
+            bad = dict(options, positive_token_id=invalid)
+            validate_batch_payload(CommandOp.FORWARD_ONLY, dict(payload, loss_fn_config=bad), cfg)
+    for invalid in ({"critic_loss": "bce"}, dict(options, critic_loss="mse"), dict(options, value_clip=0.2)):
+        with pytest.raises(UserInputError):
+            validate_batch_payload(CommandOp.FORWARD_ONLY, dict(payload, loss_fn_config=invalid), cfg)
+    with pytest.raises(UserInputError):
+        validate_batch_payload(CommandOp.FORWARD_ONLY, payload, make_config(tmp_path, model_role="critic"))
+
+
+def test_critic_schema_and_packing(tmp_path):
+    cfg = make_config(tmp_path, train_mode="full", model_role="critic", n_slots=1)
+    op = CommandOp.FORWARD_BACKWARD
+    inputs = dict(target_tokens=[1, 2], weights=[0.0, 1.0], returns=[1.0, 1.0])
+    plain = build_datum([0, 1], inputs, 0)
+    old = build_datum([0, 1], dict(inputs, values=[0.0, 0.0]), 1)
+    assert plain["returns"].dtype == np.float32 and plain["returns"].flags.c_contiguous
+
+    def validate(rows, config=None):
+        payload = dict(datums=rows, loss_fn="ppo", loss_fn_config=config)
+        validate_batch_payload(op, payload, cfg)
+        return PendingRequest(Command("test", 1, op, payload, "r", 1), rows).pack_key()
+
+    assert validate([old]) != validate([plain])
+    bce = {"critic_loss": "bce"}
+    assert validate([plain], bce) != validate([plain])
+    with pytest.raises(UserInputError, match="critic_loss"):
+        validate([plain], {"critic_loss": "unknown"})
+    with pytest.raises(UserInputError, match="num-bins"):
+        validate([plain], {"critic_loss": "hl_gauss", "vmin": -0.1, "vmax": 1.1})
+    with pytest.raises(UserInputError, match="value_clip"):
+        validate([old], bce)
+    with pytest.raises(UserInputError, match="value_clip"):
+        validate([plain], dict(bce, value_clip=0.1))
+    for target in (-0.1, 1.1):
+        with pytest.raises(UserInputError, match="BCE returns"):
+            validate([dict(plain, returns=[0.0, target])], bce)
+    for mixed in ([old, plain], [plain, old]):
+        with pytest.raises(UserInputError, match="datum 1.*values"):
+            validate(mixed)
+    with pytest.raises(UserInputError, match="value_clip"):
+        validate([plain], {"value_clip": 0.1})
+    for radius in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(UserInputError, match="value_clip"):
+            validate([old], {"value_clip": radius})
+    with pytest.raises(UserInputError, match="returns"):
+        validate([dict(plain, returns=[0.0])])
+    with pytest.raises(UserInputError, match="export"):
+        validate_batch_payload(CommandOp.SAVE_WEIGHTS_FOR_SAMPLER, {}, cfg)
+    rendered = render_result({"op": "forward_only", "outputs": [{"loss": 0.0, "values": old["values"]}]})
+    assert rendered["loss_fn_outputs"][0]["values"]["data"] == [0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "field,bad", [("weights", -1.0), ("returns", 1.0e100), ("values", float("nan")), ("returns", "bad")]
+)
+def test_invalid_critic_inputs_are_rejected_before_dispatch(field, bad):
+    inputs = dict(target_tokens=[1], weights=[1.0], returns=[1.0])
+    inputs[field] = [bad]
+    with pytest.raises(UserInputError, match=f"datum 2: {field}"):
+        build_datum([0], inputs, 2)

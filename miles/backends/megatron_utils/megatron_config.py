@@ -12,6 +12,7 @@ from typing import Any, ClassVar, Literal
 import pydantic
 import yaml
 
+from miles.utils.args.configs.tinker import is_tinker_critic
 from miles.utils.args.custom_function import resolve_custom_function_overrides
 from miles.utils.args.enhanced_argparse_namespace import EnhancedArgparseNamespace, SerializableConfigDict
 from miles.utils.file_arg_utils import resolve_file_arg
@@ -283,6 +284,14 @@ def resolve_megatron_config(args: Namespace, *, base_args: dict[str, Any]) -> Me
 
 
 def _compute_trainers(args: Namespace) -> list[MegatronTrainerConfig]:
+    if is_tinker_critic(args):
+        if args.megatron_config or args.use_critic:
+            raise ValueError("A standalone Tinker critic cannot share a native actor/critic or multi-model run")
+        return [
+            MegatronTrainerConfig(
+                trainer_id=CRITIC_ROLE, model_id=None, role=CRITIC_ROLE, actor_index=None, overrides={}
+            )
+        ]
     if (raw := _resolve_raw_megatron_config(args.megatron_config)) is None:
         trainers = [
             MegatronTrainerConfig(trainer_id=ACTOR_ROLE, model_id=None, role=ACTOR_ROLE, actor_index=0, overrides={})

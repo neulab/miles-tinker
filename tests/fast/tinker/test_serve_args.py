@@ -4,7 +4,7 @@ from argparse import Namespace
 
 import pytest
 
-from miles.tinker.arguments import configure_tinker_args
+from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 
 
 def _full_args(**overrides) -> Namespace:
@@ -39,12 +39,6 @@ def test_full_mode_accepts_the_recipe_and_disables_the_ddp_nan_check():
 @pytest.mark.parametrize(
     "overrides",
     [
-        dict(multi_lora_n_adapters=2),
-        dict(lora_rank=8),
-        dict(overlap_grad_reduce=True),
-        dict(overlap_param_gather=True),
-        dict(colocate=True),
-        dict(offload_train=True),
         dict(use_dynamic_batch_size=False),
         dict(use_precision_aware_optimizer=True),
         dict(calculate_per_token_loss=True),
@@ -54,6 +48,29 @@ def test_full_mode_accepts_the_recipe_and_disables_the_ddp_nan_check():
 def test_full_mode_rejects_settings_that_break_accumulation(overrides):
     with pytest.raises(AssertionError):
         configure_tinker_args(_full_args(**overrides))
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("multi_lora_n_adapters", 2),
+        ("lora_rank", 8),
+        ("overlap_grad_reduce", True),
+        ("overlap_param_gather", True),
+        ("colocate", True),
+        ("offload_train", True),
+    ],
+)
+def test_full_mode_checks_final_settings_after_preprocessing(field, value):
+    args = _full_args()
+    configure_tinker_args(args)
+    args.raw_megatron = Namespace(base_args={})
+    if field.startswith("overlap_"):
+        args.raw_megatron.base_args[field] = value
+    else:
+        setattr(args, field, value)
+    with pytest.raises(ValueError):
+        validate_tinker_args(args)
 
 
 def test_full_mode_forces_retract_pausing():
@@ -72,6 +89,7 @@ def test_trainer_config_preserves_tinker_train_mode_and_selects_full_actors():
     from miles.ray.specs.train import ACTOR_ROLE, _trainer_worker_class
     from miles.utils.args.runtime import TrainerConfig
 
+    assert TrainerConfig.model_fields["tinker_critic_head_only"].default is False
     assert "tinker_train_mode" in TrainerConfig.model_fields
     assert "tinker_r3_check" in TrainerConfig.model_fields
 

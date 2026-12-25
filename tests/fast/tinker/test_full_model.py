@@ -386,3 +386,37 @@ def test_resume_uses_runtime_only_load_fields_and_optimizer(rig, monkeypatch):
     rig.executor.load_state(rig.args, rig.model, optimizer, "/resume", load_optimizer=True)
     assert CHECKPOINT_LOAD_FIELDS.isdisjoint(vars(backend))
     assert not optimizer.calls
+
+
+def test_critic_scoring_preserves_pending_gradients_even_on_bad_values(rig, monkeypatch):
+    executor = rig.executor
+    rig.args.tinker_model_role = "critic"
+    rig.args.tinker_critic_head = "value"
+    optimizer = FakeOptimizer()
+    rank = SimpleNamespace(rank=0)
+    monkeypatch.setattr(executor, "get_parallel_state", lambda: SimpleNamespace(cp=rank, tp=rank))
+    run = executor.run_forward_backward_pass
+
+    def pass_with_values(*args, **kwargs):
+        result = run(*args, **kwargs)
+        report = result[0]["per_datum"][0]
+        report["values"] = torch.tensor([value])
+        del report["logprobs"]
+        return result
+
+    monkeypatch.setattr(executor, "run_forward_backward_pass", pass_with_values)
+    gradient = rig.model[0].params_with_grad[0].main_grad
+    for unit in (1, 2):
+        value = 0.25
+        executor.forward_backward(rig.args, unit, rig.model, optimizer, {})
+        before = dict(executor._state)
+        assert before["pending_finalize"] and not before["dirty"]
+        for value in (0.5, float("nan")):
+            result = executor.forward_backward(rig.args, unit, rig.model, optimizer, {}, forward_only=True)
+            assert ("error" in result) == (value != 0.5)
+            assert executor._state == before
+            assert gradient.item() == 5.0
+            assert executor.tinker_perf._window_num_units == unit
+    assert executor.optim_step(rig.args, rig.model, optimizer, ADAM)["skipped"] == 0
+    assert rig.log.count("finalize") == 1
+    assert optimizer.calls.count("step") == 1

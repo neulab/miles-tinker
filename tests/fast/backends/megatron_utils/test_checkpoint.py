@@ -198,3 +198,28 @@ class TestDeepSeekCheckpointCompatibility:
                 skip_load_to_model_and_opt=False,
                 args=args,
             )
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("bins", [1, 101])
+def test_critic_hf_reset_recreates_the_same_projection(monkeypatch, nested, bins):
+    model = torch.nn.Module()
+    if nested:
+        model.language_model = torch.nn.Module()
+    text = model.language_model if nested else model
+    text.output_layer = checkpoint.LinearForLastLayer(
+        32, bins, config=SimpleNamespace(sequence_parallel=False), init_std=1 / 33, seed=1234
+    )
+    monkeypatch.setattr(checkpoint, "unwrap_model", lambda chunks: chunks)
+    head = text.output_layer
+    model.to(torch.bfloat16)
+    inputs = torch.ones((3, 1, 32), dtype=torch.bfloat16)
+    original, _ = head(inputs)
+    assert original.dtype == torch.float32 and original.shape == (3, 1, bins)
+    head.weight.detach().fill_(1)
+    head.bias.detach().fill_(1)
+    with checkpoint._hide_critic_value_head_from_hf_load([model]):
+        assert "output_layer" not in text._modules
+    assert text.output_layer is head
+    restored, _ = head(inputs)
+    torch.testing.assert_close(restored, original, atol=0, rtol=0)

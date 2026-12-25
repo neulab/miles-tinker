@@ -54,3 +54,31 @@ def test_optim_window_drains_units_and_timer(monkeypatch):
 def test_unmeasured_window_reports_counts_only():
     metrics = tinker_perf.pop_optim_window_metrics(Namespace(mfu_peak_tflops=600.0))
     assert metrics == {"num_tokens": 0, "num_datums": 0, "num_units": 0}
+
+
+@pytest.mark.parametrize("head_only,expected_flops", [(False, 128), (True, 256)])
+@pytest.mark.parametrize("bins", [1, 101])
+def test_critic_head_flops_before_training_multiplier(monkeypatch, head_only, expected_flops, bins):
+    model = tinker_perf.ModelFlops(layers=(), lm_head=1024)
+    monkeypatch.setattr(tinker_perf, "_cached_model_flops", lambda _: model)
+    args = Namespace(
+        hf_checkpoint="base",
+        tinker_model_role="critic",
+        tinker_critic_head_only=head_only,
+        tinker_critic_num_bins=bins,
+        backend=Namespace(hidden_size=16),
+    )
+    assert tinker_perf.fwd_tflops_per_gpu([3, 5], args, 2) * 1e12 == pytest.approx(expected_flops * bins)
+    assert model.lm_head == 1024
+
+
+@pytest.mark.parametrize("head_only,expected_tflops", [(True, 20.0), (False, 60.0)])
+def test_critic_mfu(monkeypatch, head_only, expected_tflops):
+    monkeypatch.setattr(tinker_perf, "fwd_tflops_per_gpu", lambda *_: 10.0)
+    tinker_perf.note_unit([3, 5])
+    Timer().add(tinker_perf.ACTOR_TRAIN_TIMER, 0.5)
+    args = Namespace(tinker_model_role="critic", tinker_critic_head_only=head_only, mfu_peak_tflops=600.0)
+    metrics = tinker_perf.pop_optim_window_metrics(args)
+    assert metrics["actor_train_tok_per_s"] == 16
+    assert metrics["actor_train_tflops"] == expected_tflops
+    assert metrics["actor_train_mfu"] == pytest.approx(expected_tflops / 600.0)

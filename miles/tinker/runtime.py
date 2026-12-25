@@ -48,7 +48,13 @@ from tinker.types.topk_logprobs import MASK_LOGPROB
 logger = logging.getLogger(__name__)
 
 # internal datum key -> trainer batch key
-DATUM_TO_BATCH_KEYS = {"weights": "loss_weights", "advantages": "advantages", "sampling_logprobs": "rollout_log_probs"}
+DATUM_TO_BATCH_KEYS = {
+    "returns": "returns",
+    "values": "values",
+    "weights": "loss_weights",
+    "advantages": "advantages",
+    "sampling_logprobs": "rollout_log_probs",
+}
 
 ROUTING_POLICY_NATURAL = "natural"
 ROUTING_POLICY_STRICT = "strict"
@@ -96,6 +102,9 @@ def _build_train_data(
     }
     if with_adapter_slots:
         train_data["adapter_slots"] = [slot for slot, _ in slot_datums]
+    else:
+        # Full mode schedules each datum as a separate rollout in the same step.
+        train_data["rollout_ids"] = list(range(len(datums)))
     for datum_key, batch_key in DATUM_TO_BATCH_KEYS.items():
         if datum_key in datums[0]:
             train_data[batch_key] = [datum[datum_key] for datum in datums]
@@ -237,8 +246,10 @@ class MilesBackend:
         topk_cache: TopkCache | None = None,
         deterministic_inference: bool = False,
         compact_dp_padding: bool = False,
+        model_role: str = "policy",
     ) -> None:
         self.trainer = trainer
+        self.model_role = model_role
         self.train_mode = train_mode
         # full fine-tuning publishes sampler weights by pushing the base weights to the engines
         self.inference_controller = inference_controller
@@ -321,6 +332,7 @@ class MilesBackend:
             self._note_window(slot_datums, routing_note)
         worker_results = await self._call_trainer(method, batch_id, train_data)
         by_index: dict[int, dict] = {}
+        critic = self.model_role == "critic"
         for worker_result in worker_results:
             if "error" in worker_result:
                 return worker_result
@@ -329,7 +341,11 @@ class MilesBackend:
                 if index not in by_index:
                     entry = {
                         "loss": float(datum_output["loss"]),
-                        "logprobs": datum_output["logprobs"].tolist(),
+                        **(
+                            {"values": np.asarray(datum_output["values"], dtype=np.float32)}
+                            if critic
+                            else {"logprobs": datum_output["logprobs"].tolist()}
+                        ),
                     }
                     if datum_output.get("metrics"):
                         entry["metrics"] = {k: float(v) for k, v in datum_output["metrics"].items()}

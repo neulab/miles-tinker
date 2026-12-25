@@ -130,3 +130,16 @@ def test_content_errors_preserve_the_model_queue_envelope(forward_only, invalid)
     assert op == ("forward_only" if forward_only else "forward_backward")
     assert decoded["model_id"] == "model-x" and decoded["seq_id"] == 7
     assert decoded["validation_error"]
+
+
+def test_critic_proto_preserves_float_vectors_and_rejects_bad_weights():
+    values = types.TensorData(data=[1.0, 2.0, 3.0, 4.0], dtype="float32", shape=[4])
+    inputs = dict(returns=values, values=values, weights=[0.0, 1.0, 0.0, 0.0])
+    _, decoded = decode_forward_backward_request(_sdk_request(inputs))
+    row = decoded["datums"][0]
+    for key in ("returns", "values", "weights"):
+        assert row[key].dtype.name == "float32" and row[key].flags.c_contiguous
+    assert row["returns"].tolist() == [1.0, 2.0, 3.0, 4.0]
+    inputs["weights"] = [-1.0, 0.0, 1.0, 1.0]
+    _, decoded = decode_forward_backward_request(_sdk_request(inputs))
+    assert "datum 0: weights" in decoded["validation_error"]

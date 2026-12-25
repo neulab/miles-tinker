@@ -37,7 +37,7 @@ def resolve_checkpoint_dir(checkpoint_root: str, model_id: str, kind: str, name:
 
 def build_parametrization_fields(record: ModelRecord, config: GatewayConfig) -> dict:
     """The parametrization fields the tenant record and the gateway own; targets come from the model."""
-    return {
+    fields = {
         "base_model": record.base_model,
         "lora_rank": record.lora_rank,
         "lora_alpha": record.lora_alpha,
@@ -45,6 +45,13 @@ def build_parametrization_fields(record: ModelRecord, config: GatewayConfig) -> 
         "experts_shared_outer_loras": config.experts_shared_outer_loras,
         "base_model_fingerprint": config.base_model_fingerprint,
     }
+    if config.model_role == "critic":
+        fields.update(
+            model_role="critic", value_head_shape=config.value_head_shape, critic_head_only=config.critic_head_only
+        )
+        if config.critic_head == "lm":
+            fields.update(critic_head="lm", prediction_token_ids=record.prediction_token_ids)
+    return fields
 
 
 # a checkpoint saved before commits: its owner and settings, written last

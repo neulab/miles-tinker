@@ -15,10 +15,24 @@ def _tinker_args(**overrides) -> Namespace:
         save=None,
         save_hf=None,
         tinker_checkpoint_root="/checkpoints/tinker",
+        tinker_critic_head="value",
+        tinker_critic_num_bins=1,
+        tinker_critic_head_init_std=None,
     )
     for key, value in overrides.items():
         setattr(args, key, value)
     return args
+
+
+def test_policy_rejects_critic_head_flags():
+    with pytest.raises(ValueError, match="--tinker-model-role critic"):
+        validate_tinker_args(_tinker_args(tinker_critic_head="lm"))
+    with pytest.raises(ValueError, match="--tinker-model-role critic"):
+        validate_tinker_args(_tinker_args(tinker_critic_head_only=True))
+    with pytest.raises(ValueError, match="--tinker-model-role critic"):
+        validate_tinker_args(_tinker_args(tinker_critic_num_bins=101))
+    with pytest.raises(ValueError, match="--tinker-model-role critic"):
+        validate_tinker_args(_tinker_args(tinker_critic_head_init_std=0.0))
 
 
 class TestTinkerBatchOwnership:

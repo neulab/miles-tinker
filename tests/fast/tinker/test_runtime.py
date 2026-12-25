@@ -1,12 +1,16 @@
 """Runtime translation preserves datum order, sampling parameters, and token logprobs."""
 
+import pickle
 from types import SimpleNamespace
 
 import httpx
+import numpy as np
 import pytest
 import torch
 
 from miles.backends.training_utils.checkpoint.adapter.commit import tenant_digest as library_digest
+from miles.backends.training_utils.data import rollout
+from miles.ray.rollout.train_data_conversion import _package_shards, process_rollout_data_shard
 from miles.tinker.core.types import UserInputError
 from miles.tinker.core.utils import tenant_digest as gateway_digest
 from miles.tinker.runtime import (
@@ -504,3 +508,46 @@ def test_init_process_group_hides_default_pg_to_avoid_comm_split(monkeypatch):
         assert du._world.default_pg is sentinel_default
     finally:
         du._world.pg_group_ranks.pop(fake_pg, None)
+
+
+async def test_critic_orders_real_rows_and_drops_dp_padding(monkeypatch):
+    backend = MilesBackend(None, "", None, dp_size=4, model_role="critic", train_mode="full", compact_dp_padding=False)
+    vec = np.array([0.1, 0.2], dtype=np.float32)
+    vec.flags.writeable = False
+    rows = [(0, _datum([i, i + 1, i + 2], returns=vec, values=vec, weights=vec)) for i in range(3)]
+    order = [2, 1, 3, 0, 1]  # Row 3 is padding and row 1 is reported twice.
+
+    async def workers(method, batch_id, data):
+        assert data["loss_masks"][-1] == [0, 0]
+        for key in ("returns", "values", "loss_weights"):
+            np.testing.assert_equal(data[key][2], vec)
+        return [
+            {"per_datum": [dict(sample_index=i, loss=float(rank), values=torch.full((2,), float(i)))]}
+            for rank, i in enumerate(order)
+        ]
+
+    monkeypatch.setattr(backend, "_call_trainer", workers)
+    reports = await backend.forward_backward(1, rows, "ppo", {})
+    assert [r["values"].tolist() for r in reports] == [[0, 0], [1, 1], [2, 2]]
+    assert reports[1]["loss"] == 1.0  # The first report wins.
+
+
+def test_read_only_critic_arrays_survive_sharding_and_worker_conversion(monkeypatch):
+    args = SimpleNamespace(
+        tinker_model_role="critic", qkv_format="thd", enable_witness=False, multimodal_token_space_processing=False
+    )
+    monkeypatch.setattr(rollout, "get_parallel_state", lambda: SimpleNamespace())
+    rows = []
+    for index in (0, 1, 2):
+        vector = np.array([index, index + 1], np.float32)
+        rows.append((0, _datum([0, 1, 2], returns=vector, values=vector, weights=vector)))
+    data = _build_train_data(rows, with_adapter_slots=False)
+    payload = pickle.loads(pickle.dumps(data, protocol=5))
+    first, _ = _package_shards(args, payload, [[2, 0], [1]])
+    shard = process_rollout_data_shard(args, first)
+    for key in ("values", "returns", "loss_weights"):
+        for v in shard[key]:
+            v.flags.writeable = False
+    batch = rollout.prepare_rollout_data(args, shard, sample_device=torch.device("cpu"))
+    for key in ("values", "returns", "loss_weights"):
+        torch.testing.assert_close(torch.stack(batch[key]), torch.tensor([[2.0, 3.0], [0.0, 1.0]]))

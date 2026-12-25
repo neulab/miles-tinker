@@ -199,3 +199,109 @@ def test_tinker_cp2_matches_cp1(loss_fn: str, shapes: list[tuple[int, int]]) -> 
 @pytest.mark.parametrize("loss_fn", ["importance_sampling", "cross_entropy"])
 def test_tinker_cp4_matches_cp1(loss_fn: str, recompute: bool) -> None:
     run_multiprocess(partial(_run_case, loss_fn=loss_fn, shapes=DATUM_SHAPES, recompute=recompute), world_size=4)
+
+
+def _run_critic(rank: int, world_size: int, port: int) -> None:
+    init_gloo(rank, world_size, port=port)
+    _set_parallel_state(rank, world_size, None)
+    args = make_args(
+        true_on_policy_mode=False,
+        rollout_temperature=0.7,
+        allgather_cp=False,
+        multi_lora=False,
+        tinker_model_role="critic",
+        calculate_per_token_loss=False,
+        recompute_loss_function=False,
+        use_dynamic_global_batch_size=True,
+        global_batch_size=3,
+    )
+    for shapes in ([(14, 13), (8, 7), (4, 3)], EMPTY_RANK_SHAPES):
+        rows = _make_datums(shapes)
+        if len(rows) > 1:
+            rows[-1]["loss_mask"].zero_()  # DP padding can be a full copy with nonzero client weights.
+        batch = _batch(rows, [], "ppo")
+
+        def local(chunks):
+            return torch.cat([slice_with_cp(t, 0.0, "thd") for t in chunks], dim=0).unsqueeze(0)
+
+        # Vary both vectors by position so a misaligned CP slice changes the loss or gradient.
+        returns = [torch.linspace(0.0, 1.0, n) for _, n in shapes]
+        old_values = [torch.linspace(0.8, 0.2, n) for _, n in shapes]
+        for mode, radius in (
+            ("score", None), ("plain", None), ("clip", 0.2), ("clip", 0.05), ("bce_score", None), ("bce", None),
+            ("hl_score", None), ("hl_wide", None), ("hl_train", None),
+        ):
+            scoring = mode in ("score", "bce_score", "hl_score")
+            bce = mode in ("bce", "bce_score")
+            categorical = mode.startswith("hl_")
+            data = dict(batch, forward_only=scoring)
+            if categorical:
+                data["loss_fn_config"] = {"critic_loss": "hl_gauss", "vmin": -0.1, "vmax": 1.1}
+                if mode == "hl_wide":
+                    data["loss_fn_config"]["sigma"] = 0.2  # wide enough to exercise support normalization
+                full = [torch.cat([d["logits"], d["logits"][:, :37]], dim=-1) for d in rows]
+            else:
+                full = [d["logits"][:, :1].contiguous() for d in rows]
+            if bce:
+                data["loss_fn_config"] = {"critic_loss": "bce"}
+            if scoring:
+                data["returns"] = data["loss_weights"] = None  # DataIterator fills absent keys with None.
+            else:
+                data["returns"] = returns
+            if mode == "clip":
+                data["values"] = old_values
+                if radius != 0.2:
+                    data["loss_fn_config"] = {"value_clip": radius}
+            pred = local(full).requires_grad_()
+            loss, _, logging = loss_function(args, data, 1, pred)
+            reference = [t.clone().requires_grad_() for t in full]
+            expected = []
+            for i, (tensor, d, report) in enumerate(zip(reference, rows, logging["per_datum"], strict=True)):
+                n = len(returns[i])
+                v = tensor[-n - 1 : -1, 0]
+                if categorical:
+                    scores = tensor[-n - 1 : -1]
+                    centers = -0.1 + (torch.arange(101) + 0.5) * (1.2 / 101)
+                    torch.testing.assert_close(report["values"], scores.detach().softmax(-1) @ centers)
+                else:
+                    torch.testing.assert_close(report["values"], v.detach().sigmoid() if bce else v.detach())
+                if scoring:
+                    assert report["loss"].item() == 0
+                    continue
+                error = (v - returns[i]).square()
+                if bce:
+                    error = torch.nn.functional.softplus(v) - v * returns[i]
+                if categorical:
+                    edges = torch.linspace(-0.1, 1.1, 102, dtype=torch.float64)
+                    sigma = 0.2 if mode == "hl_wide" else 0.75 * 1.2 / 101
+                    dist_y = torch.distributions.Normal(returns[i][:, None].double(), sigma)
+                    mass = dist_y.cdf(edges).diff()
+                    error = -((mass / mass.sum(-1, keepdim=True)).float() * scores.log_softmax(-1)).sum(-1)
+                if mode == "clip":
+                    clipped = v.clamp(old_values[i] - radius, old_values[i] + radius)
+                    error = torch.maximum(error, (clipped - returns[i]).square())
+                expected.append((error * torch.tensor(d["loss_weights"]) * d["loss_mask"]).sum())
+                torch.testing.assert_close(report["loss"], expected[-1].detach())
+            if scoring:
+                assert loss.item() == 0
+                for temperature in (0.7, 1.0):
+                    args.true_on_policy_mode = True
+                    args.rollout_temperature = temperature
+                    _, _, repeated = loss_function(args, data, 1, pred)
+                    for a, b in zip(logging["per_datum"], repeated["per_datum"], strict=True):
+                        torch.testing.assert_close(a["values"], b["values"], rtol=0, atol=0)
+                args.true_on_policy_mode = False
+                args.rollout_temperature = 0.7
+            else:
+                loss.backward()
+                sum(expected).backward()
+                torch.testing.assert_close(pred.grad, local([t.grad for t in reference]))
+                reduced = loss.detach().clone()
+                dist.all_reduce(reduced)
+                torch.testing.assert_close(reduced, sum(expected).detach())
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("cp", [1, 2, 4])
+def test_critic_packed_prefixes_loss_and_gradients(cp):
+    run_multiprocess(_run_critic, world_size=cp)

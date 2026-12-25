@@ -233,7 +233,9 @@ def _is_megatron_checkpoint(path: str | Path) -> bool:
 def _hide_critic_value_head_from_hf_load(ddp_model):
     value_heads = [
         (chunk, name, head)
-        for chunk in unwrap_model(ddp_model)
+        for model in unwrap_model(ddp_model)
+        for chunk in (model, getattr(model, "language_model", None))  # config-access-exempt: optional text backbone
+        if chunk is not None
         for name, head in chunk.named_children()
         if isinstance(head, LinearForLastLayer)
     ]
@@ -244,6 +246,8 @@ def _hide_critic_value_head_from_hf_load(ddp_model):
     finally:
         for chunk, name, head in value_heads:
             setattr(chunk, name, head)
+            if head.seed is not None:
+                head.initialize_value_head()
 
 
 def create_mbridge_for_model(model, hf_path: str):

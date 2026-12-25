@@ -26,7 +26,8 @@ BASE_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 class _Gateway:
     """The app + service loop in a daemon thread; the sync SDK runs in the test thread."""
 
-    def __init__(self) -> None:
+    def __init__(self, **overrides) -> None:
+        self.overrides = overrides
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             self.port = probe.getsockname()[1]
@@ -37,7 +38,10 @@ class _Gateway:
     def _serve(self) -> None:
         async def main():
             self.service = make_service(
-                tempfile.mkdtemp(prefix="tinker-sdk-flow-"), base_model=BASE_MODEL, n_slots=2, trains_unembed=True
+                tempfile.mkdtemp(prefix="tinker-sdk-flow-"),
+                base_model=BASE_MODEL,
+                trains_unembed=True,
+                **self.overrides,
             )
             run_task = asyncio.create_task(self.service.run())
             self._server = uvicorn.Server(
@@ -141,3 +145,62 @@ def test_the_sdk_training_loop(gateway, sdk):
     assert "/weights/" in load_source["path"] and os.path.isdir(load_source["path"])
 
     assert gateway.service.backend.named("export_slot"), "sampler saves export the adapter for the engines"
+
+
+@pytest.mark.parametrize("head,bins", [("value", 1), ("value", 101), ("lm", 1)])
+def test_sdk_critic(head, bins):
+    gateway = _Gateway(
+        train_mode="full", n_slots=1, model_role="critic", value_head_size=8,
+        critic_head=head, critic_num_bins=bins, batch_token_budget=4,
+    ).start()
+    try:
+        sdk = tinker.ServiceClient(base_url=gateway.url, api_key="tml-fast-suite")
+        training = sdk.create_lora_training_client(base_model=BASE_MODEL, rank=0)
+        model_input = types.ModelInput.from_ints([3, 4, 5])
+        inputs = {"target_tokens": [4, 5, 6]}
+        row = types.Datum(model_input=model_input, loss_fn_inputs=inputs)
+        hl = {"critic_loss": "hl_gauss", "vmin": -0.1, "vmax": 1.1}
+        configs = [hl] if bins > 1 else [None, {"value_clip": 0.2}, {"critic_loss": "bce"}]
+        if head == "lm":
+            configs = [{"critic_loss": "bce", "negative_token_id": 15, "positive_token_id": 16}]
+        scored = training.forward([row], loss_fn="ppo", loss_fn_config=configs[0]).result()
+        assert list(scored.loss_fn_outputs[0]["values"].data) == [0.25] * 3
+        assert scored.metrics["loss:sum"] == 0
+        for config in configs:
+            targets = [0.5, 1.0, 0.0]
+            data = dict(
+                inputs, returns=types.TensorData(data=targets, dtype="float32", shape=[3]), weights=[0.0, 0.25, 0.25]
+            )
+            if config and "value_clip" in config:
+                data["values"] = scored.loss_fn_outputs[0]["values"]
+            datum = types.Datum(model_input=model_input, loss_fn_inputs=data)
+            if config and config.get("critic_loss") == "bce":
+                training.forward([row], loss_fn="ppo", loss_fn_config=config).result()
+                assert gateway.service.backend.named("forward_only")[-1]["loss_fn_config"] == config
+            result = training.forward_backward([datum, datum], loss_fn="ppo", loss_fn_config=config).result()
+            assert gateway.service.backend.named("forward_backward")[-1]["loss_fn_config"] == (config or {})
+            assert result.metrics["num_tokens:sum"] == 6
+            assert [list(d["values"].data) for d in result.loss_fn_outputs] == [targets] * 2
+            training.optim_step(types.AdamParams(learning_rate=5e-6)).result()
+        path = training.save_state(name="critic").result().path
+        training.load_state(path).result()
+        assert not gateway.service.backend.named("load_slot")[-1]["source"]["load_optimizer"]
+        training.load_state_with_optimizer(path).result()
+        assert gateway.service.backend.named("load_slot")[-1]["source"]["load_optimizer"]
+        sdk.close("success").result()
+        fresh = tinker.ServiceClient(base_url=gateway.url, api_key="tml-fast-suite")
+        resumed = fresh.create_training_client_from_state_with_optimizer(path)
+        assert resumed.get_info().lora_rank == 0
+        metadata = gateway.service.backend.named("save_slot")[-1]["parametrization_fields"]
+        if head == "lm":
+            assert metadata["value_head_shape"] == [gateway.service.config.vocab_size, 8]
+            assert metadata["prediction_token_ids"] == [15, 16]
+            swapped = dict(configs[0], negative_token_id=16, positive_token_id=15)
+            with pytest.raises(tinker.RequestFailedError, match="Expected prediction token IDs"):
+                resumed.forward([row], loss_fn="ppo", loss_fn_config=swapped).result()
+        else:
+            assert metadata["value_head_shape"] == [bins, 8]
+        assert gateway.service.backend.named("load_slot")[-1]["source"]["load_optimizer"]
+        fresh.close("success").result()
+    finally:
+        gateway.stop()

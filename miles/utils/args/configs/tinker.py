@@ -1,9 +1,31 @@
 from miles.utils.args.schema import A, Arg, BaseConfig
 
 
+def is_tinker_critic(args) -> bool:
+    """Native training and standalone loss callers can use namespaces without gateway settings."""
+    return (
+        getattr(args, "tinker_model_role", "policy") == "critic"
+    )  # config-access-exempt: native namespaces omit gateway flags
+
+
 class TinkerConfig(BaseConfig):
     tinker_lora_groups: list[str] | None = None
 
+    tinker_model_role: A[
+        str, Arg(choices=["policy", "critic"], help="Serve a policy or a standalone full-training value model")
+    ] = "policy"
+    tinker_critic_head: A[
+        str, Arg(choices=["value", "lm"], help="Use a value head or the pretrained LM head (TP=1)")
+    ] = "value"
+    tinker_critic_head_only: A[
+        bool, Arg(help="Freeze the standalone critic backbone and train only the value projection and its bias")
+    ] = False
+    tinker_critic_num_bins: A[
+        int, Arg(help="Value head outputs per token. Use 1 for MSE or BCE and 101 for standard HL-Gauss.")
+    ] = 1
+    tinker_critic_head_init_std: A[
+        float | None, Arg(help="Standard deviation of initial critic head weights (default: 1 / (hidden_size + 1)).")
+    ] = None
     tinker_server_host: A[str, Arg()] = "0.0.0.0"
     tinker_server_port: A[int, Arg()] = 10613
     tinker_base_model: A[

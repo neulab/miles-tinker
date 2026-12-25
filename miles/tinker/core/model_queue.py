@@ -29,9 +29,14 @@ class PendingRequest:
         return self.remaining == 0
 
     def pack_key(self) -> tuple:
-        """Datums pack into one BatchUnit only within the same (op, loss_fn, config)."""
+        """Datums pack into one BatchUnit only with the same operation, loss options and old-value schema."""
         config = self.command.payload.get("loss_fn_config") or {}
-        return (self.command.op, self.command.payload["loss_fn"], tuple(sorted(config.items())))
+        return (
+            self.command.op,
+            self.command.payload["loss_fn"],
+            tuple(sorted(config.items())),
+            bool(self.datums and "values" in self.datums[0]),
+        )
 
 
 class ModelRequestQueue:

@@ -83,6 +83,12 @@ class TinkerService:
         self.models: dict[str, ModelRecord] = {}
         self.sessions: dict[str, SessionRecord] = {}
         self.sampling_sessions: dict[str, SamplingSessionRecord] = {}
+        if config.critic_head == "lm" and config.model_role != "critic":
+            raise ValueError("LM-head BCE requires a critic")
+        if config.critic_head_only and config.model_role != "critic":
+            raise ValueError("Head-only training requires a critic")
+        if config.model_role == "critic" and (config.train_mode != "full" or not config.value_head_size):
+            raise ValueError("The critic requires full training and a text hidden size")
         if config.train_mode == "full" and config.n_slots != 1:
             raise ValueError(f"train_mode='full' serves exactly one model, got n_slots={config.n_slots}")
         self.free_slots = set(range(config.n_slots))
@@ -219,7 +225,9 @@ class TinkerService:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")
         lora_config = payload.get("lora_config") or {}
         if self.config.train_mode == "full":
-            # the SDK always sends a LoRA config; full fine-tuning trains the base weights instead
+            # The SDK sends a LoRA config even for rank-zero training.
+            if self.config.critic_head_only and lora_config.get("rank", 0) != 0:
+                raise UserInputError("A head-only critic requires rank=0")
             rank, alpha = 0, 0.0
         else:
             validate_model_config(lora_config, self.config)
@@ -309,6 +317,7 @@ class TinkerService:
             lora_rank=rank,
             lora_alpha=alpha,
             create_request_id=future.request_id,
+            prediction_token_ids=source.get("prediction_token_ids"),
         )
         self.models[model_id] = record
         self.scheduler.add_model_queue(ModelRequestQueue(model_id, tenant, slot))
@@ -434,6 +443,14 @@ class TinkerService:
             self.backend.forward_backward if batch.op == CommandOp.FORWARD_BACKWARD else self.backend.forward_only
         )
         try:
+            if self.config.critic_head == "lm":
+                # Bind in execution order so a queued load restores the pair before the next batch.
+                record = self.models[refs[0].model_queue.model_id]
+                options = batch.loss_fn_config
+                ids = [int(options["negative_token_id"]), int(options["positive_token_id"])]
+                if record.prediction_token_ids is not None and ids != record.prediction_token_ids:
+                    raise UserInputError(f"Expected prediction token IDs {record.prediction_token_ids}, got {ids}")
+                record.prediction_token_ids = ids
             outputs = await forward(self._batch_counter, slot_datums, batch.loss_fn, batch.loss_fn_config)
         except UserInputError as error:
             await self._fail_batch(batch, str(error), "user")
@@ -573,8 +590,29 @@ class TinkerService:
         committed = self.backend.resolve_adapter(os.path.dirname(checkpoint_dir), name, source_tenant, source_id)
         if committed is None:
             # saved before commits: torch_dist with META.json, which the trainer's legacy loader reads
-            return read_checkpoint_metadata(checkpoint_dir, source_tenant, payload["path"]), checkpoint_dir
-        return committed["parametrization"], committed["path"]
+            source = read_checkpoint_metadata(checkpoint_dir, source_tenant, payload["path"])
+        else:
+            source, checkpoint_dir = committed["parametrization"], committed["path"]
+        # Both in-place and create-via-load validate before a worker changes state.
+        if source.get("model_role", "policy") != self.config.model_role:
+            raise UserInputError(f"checkpoint {payload['path']!r} has an incompatible model role")
+        if self.config.model_role == "critic" and (
+            source.get("critic_head", "value") != self.config.critic_head
+            or source.get("value_head_shape") != self.config.value_head_shape
+            or source.get("base_model_fingerprint") != self.config.base_model_fingerprint
+        ):
+            raise UserInputError(f"checkpoint {payload['path']!r} has an incompatible critic architecture")
+        # Older critic checkpoints always trained the entire model.
+        if (
+            self.config.model_role == "critic"
+            and payload["optimizer"]
+            and source.get("critic_head_only", False) is not self.config.critic_head_only
+        ):
+            raise UserInputError(
+                f"checkpoint {payload['path']!r} has a different critic_head_only setting. "
+                "Load weights with optimizer=False to switch training modes."
+            )
+        return source, checkpoint_dir
 
     async def _load_state(self, record: ModelRecord, payload: dict) -> dict:
         source, ckpt_path = self._resolve_checkpoint_for_load(record.tenant, payload)
@@ -590,7 +628,12 @@ class TinkerService:
                 raise UserInputError(
                     f"checkpoint {payload['path']!r} has {key}={source[key]!r}; this model has {expected!r}"
                 )
+        ids = source.get("prediction_token_ids")
+        if record.prediction_token_ids is not None and ids is not None and record.prediction_token_ids != ids:
+            raise UserInputError(f"Checkpoint uses different prediction token IDs {ids}")
         fields = build_parametrization_fields(record, self.config) | {"lora_alpha": source["lora_alpha"]}
+        if ids is not None:
+            fields["prediction_token_ids"] = ids
         failure = await self.backend.load_slot(
             record.slot,
             record.lora_rank,
@@ -605,6 +648,8 @@ class TinkerService:
             return failure
         # the tenant record owns alpha; the SDK cannot set it, so a loaded adapter keeps its own
         record.lora_alpha = source["lora_alpha"]
+        if ids is not None:
+            record.prediction_token_ids = ids
         return {"op": "load_state"}
 
     async def _save_weights_for_sampler(self, record: ModelRecord, payload: dict) -> dict:
@@ -852,6 +897,8 @@ class TinkerService:
         }
 
     def create_sampling_session(self, tenant: str, payload: dict) -> str:
+        if self.config.model_role == "critic":
+            raise UserInputError("A critic cannot sample")
         session = self._session_for(tenant, payload["session_id"])
         base_model = payload.get("base_model")
         if base_model is not None and base_model != self.config.base_model:
@@ -885,6 +932,8 @@ class TinkerService:
         }
 
     def submit_sample(self, tenant: str, payload: dict) -> tuple[str, list[str]]:
+        if self.config.model_role == "critic":
+            raise UserInputError("A critic cannot sample")
         base_model = payload.get("base_model")
         if base_model is not None and base_model != self.config.base_model:
             raise UserInputError(f"this gateway serves {self.config.base_model!r}, not {base_model!r}")

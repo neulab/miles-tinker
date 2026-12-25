@@ -5,16 +5,20 @@ The SDK represents custom-loss gradients as `weights = -dL/dlogprob` with `cross
 Per-datum outputs are gathered across the CP group; the loss stays a local-shard sum.
 """
 
+import math
+import os
 from argparse import Namespace
 from collections.abc import Callable
-import os
 
 import torch
 import torch.distributed as dist
 
 from miles.backends.training_utils.data.context_parallel import get_local_response_loss_masks, slice_log_prob_with_cp
 from miles.backends.training_utils.loss.hub import fused_lm_head
-from miles.backends.training_utils.loss.hub.logit_processors import _iter_response_chunks, get_log_probs_and_entropy
+from miles.backends.training_utils.loss.hub.logit_processors import (
+    _iter_response_chunks,
+    get_log_probs_and_entropy,
+)
 from miles.backends.training_utils.loss.hub.math_utils import compute_approx_kl
 from miles.backends.training_utils.loss.hub.score_centering import (
     ScoreCenteringInputs,
@@ -87,6 +91,8 @@ def _gather_per_datum_outputs(
     log_probs: list[torch.Tensor],
     per_datum_losses: list[torch.Tensor],
     per_datum_metrics: list[dict[str, torch.Tensor]] | None = None,
+    *,
+    prediction_key: str = "logprobs",
 ) -> list[dict]:
     """Per-datum outputs reported back to the client; identical on every CP rank."""
     if not per_datum_losses:
@@ -129,7 +135,7 @@ def _gather_per_datum_outputs(
     for idx, (sample_index, full_logprob, full_loss) in enumerate(
         zip(batch["sample_indices"], full_logprobs, full_losses, strict=True)
     ):
-        entry = {"sample_index": sample_index, "logprobs": full_logprob, "loss": full_loss}
+        entry = {"sample_index": sample_index, prediction_key: full_logprob, "loss": full_loss}
         if full_metrics is not None:
             entry["metrics"] = full_metrics[idx]
         results.append(entry)
@@ -143,13 +149,86 @@ def _sum_loss_and_outputs(
     log_probs: list[torch.Tensor],
     per_datum_losses: list[torch.Tensor],
     per_datum_metrics: list[dict[str, torch.Tensor]] | None = None,
+    *,
+    prediction_key: str = "logprobs",
 ) -> tuple[torch.Tensor, dict]:
     if any(log_prob.numel() for log_prob in log_probs):
         loss = torch.stack(per_datum_losses).sum()
     else:
         loss = logits[..., :0].sum(dtype=torch.float32)  # zero, but still connected to logits for backward
-    per_datum = _gather_per_datum_outputs(args, batch, log_probs, per_datum_losses, per_datum_metrics=per_datum_metrics)
+    per_datum = _gather_per_datum_outputs(
+        args, batch, log_probs, per_datum_losses, per_datum_metrics=per_datum_metrics, prediction_key=prediction_key
+    )
     return loss, {"loss": loss.detach(), "per_datum": per_datum}
+
+
+def _hl_gauss_loss(
+    logits: torch.Tensor, targets: torch.Tensor, edges: torch.Tensor, sigma: float
+) -> torch.Tensor:
+    """Cross-entropy with a Gaussian integrated over each bin and normalized on the support."""
+    # Unweighted positions may have placeholder returns outside the support.
+    targets = targets.clamp(edges[0], edges[-1])
+    # The CDF's constant and 1/2 cancel. Using erf directly preserves small differences near zero.
+    cdf = torch.erf((edges - targets[:, None]) / (math.sqrt(2.0) * sigma))
+    probs = cdf.diff(dim=-1) / (cdf[:, -1:] - cdf[:, :1])
+    return torch.nn.functional.cross_entropy(logits, probs, reduction="none")
+
+
+def ppo_value_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict]:
+    """Report one value per prefix, including for categorical heads. Only the local shard needs bin logits."""
+    config = batch.get("loss_fn_config") or {}
+    objective = config.get("critic_loss", "mse")
+    chunks = _iter_response_chunks(
+        logits,
+        args=args,
+        unconcat_tokens=batch["unconcat_tokens"],
+        total_lengths=batch["total_lengths"],
+        response_lengths=batch["response_lengths"],
+        max_seq_lens=batch.get("max_seq_lens"),
+        include_response_indices=False,
+        apply_temperature=False,
+    )
+    if objective == "hl_gauss":
+        bins = logits.size(-1)
+        lo, hi = config["vmin"], config["vmax"]
+        sigma = config.get("sigma", 0.75 * (hi - lo) / bins)
+        edges = torch.linspace(lo, hi, bins + 1, dtype=torch.float32, device=logits.device)
+        centers = (edges[1:] + edges[:-1]) / 2
+        raw = [chunk.float() for chunk, _, _ in chunks]
+        values = [(v.detach().softmax(-1) * centers).sum(-1) for v in raw]
+    else:
+        assert logits.size(-1) == 1
+        raw = [chunk.squeeze(-1).float() for chunk, _, _ in chunks]
+        values = [v.sigmoid() for v in raw] if objective == "bce" else raw
+    if batch["forward_only"]:
+        losses = [value.new_zeros(()) for value in values]
+    else:
+        targets = _local_response_values(args, batch, batch["returns"])
+        weights = _local_response_values(args, batch, batch["loss_weights"])
+        masks = _local_response_masks(args, batch, values)
+        previous = batch.get("values")
+        old = _local_response_values(args, batch, previous) if previous is not None else None
+        radius = config.get("value_clip", 0.2)
+        losses = []
+        for i, (value, target, weight, mask) in enumerate(zip(raw, targets, weights, masks, strict=True)):
+            target = _as_tensor_like(target, value).detach()
+            if objective == "hl_gauss":
+                error = _hl_gauss_loss(value, target, edges, sigma)
+            elif objective == "bce":
+                error = torch.nn.functional.binary_cross_entropy_with_logits(value, target, reduction="none")
+            else:
+                error = (value - target).square()
+            if old is not None:
+                base = _as_tensor_like(old[i], value).detach()
+                clipped = base + (value - base).clamp(-radius, radius)
+                error = torch.maximum(error, (clipped - target).square())
+            losses.append((error * _as_tensor_like(weight, value).detach() * mask).sum())
+    return _sum_loss_and_outputs(args, batch, logits, values, losses, prediction_key="values")
 
 
 def cross_entropy_loss_function(

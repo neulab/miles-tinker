@@ -5,6 +5,7 @@ so each output scores logprob(t[i] | x[0..i])."""
 
 import math
 
+import numpy as np
 import pydantic
 
 import tinker
@@ -191,12 +192,29 @@ def model_input_tokens(model_input: dict) -> list[int]:
     return tokens
 
 
-def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) -> dict:
+def _critic_vector(values, name: str, index: int) -> np.ndarray:
+    try:
+        raw = np.asarray(values)
+    except (TypeError, ValueError) as exc:
+        raise UserInputError(f"datum {index}: {name} must be a numeric vector") from exc
+    if raw.ndim != 1 or raw.dtype.kind not in "iuf":
+        raise UserInputError(f"datum {index}: {name} must be a numeric vector")
+    with np.errstate(over="ignore"):
+        vector = np.ascontiguousarray(raw, dtype=np.float32)
+    if not np.isfinite(vector).all() or (name == "weights" and (vector < 0).any()):
+        raise UserInputError(f"datum {index}: {name} must be finite and weights must be nonnegative")
+    return vector
+
+
+def build_datum(input_tokens: list[int], inputs: dict, index: int) -> dict:
     """One decoded datum (token list + loss_fn_inputs lists) -> internal datum."""
     unknown = set(inputs) - set(LOSS_INPUT_KEYS) - {"target_tokens"}
     if unknown:
         raise UserInputError(f"datum {index}: unknown loss_fn_inputs {sorted(unknown)}")
+    critic = "returns" in inputs
     for name, values in inputs.items():
+        if critic and name in ("returns", "values", "weights"):
+            continue
         if any(isinstance(value, (list, tuple)) for value in values):
             raise UserInputError(
                 f"datum {index}: loss_fn_inputs[{name!r}] must be 1-D; multi-target inputs are not supported"
@@ -209,7 +227,11 @@ def build_datum(input_tokens: list[int], inputs: dict[str, list], index: int) ->
     datum = {"tokens": input_tokens + targets[-1:], "target_len": len(targets), "target_tokens": targets}
     for wire_key, datum_key in LOSS_INPUT_KEYS.items():
         if wire_key in inputs:
-            datum[datum_key] = [float(value) for value in inputs[wire_key]]
+            datum[datum_key] = (
+                _critic_vector(inputs[wire_key], wire_key, index)
+                if critic
+                else [float(value) for value in inputs[wire_key]]
+            )
     return datum
 
 
@@ -275,19 +297,24 @@ _SC_WEIGHTED_METRIC_KEYS = (
 )
 
 
+def prediction_key(outputs: list[dict]) -> str:
+    return "values" if outputs and "values" in outputs[0] else "logprobs"
+
+
 def forward_backward_metrics(outputs: list[dict]) -> dict[str, float]:
     """Request-level metrics in the SDK's ``name:reduction`` form."""
+    key = prediction_key(outputs)
     metrics: dict[str, float] = {
         "loss:sum": float(sum(output["loss"] for output in outputs)),
-        "num_tokens:sum": float(sum(len(output["logprobs"]) for output in outputs)),
+        "num_tokens:sum": float(sum(len(output[key]) for output in outputs)),
         "num_datums:sum": float(len(outputs)),
     }
     nonfinite_loss = sum(int(output.get("nonfinite_loss", 0)) for output in outputs)
-    nonfinite_logprobs = sum(int(output.get("nonfinite_logprobs", 0)) for output in outputs)
+    nonfinite_predictions = sum(int(output.get(f"nonfinite_{key}", 0)) for output in outputs)
     if nonfinite_loss:
         metrics["nonfinite_loss:sum"] = float(nonfinite_loss)
-    if nonfinite_logprobs:
-        metrics["nonfinite_logprobs:sum"] = float(nonfinite_logprobs)
+    if nonfinite_predictions:
+        metrics[f"nonfinite_{key}:sum"] = float(nonfinite_predictions)
     extra_sums: dict[str, float] = {}
     for output in outputs:
         for key, value in (output.get("metrics") or {}).items():
@@ -311,12 +338,12 @@ def render_result(result: dict) -> dict:
     op = result["op"]
     if op in ("forward_backward", "forward_only"):
         outputs = result["outputs"]
+        key = prediction_key(outputs)
         return {
             "type": "forward_backward",
             "loss_fn_output_type": "ArrayRecord",
             "loss_fn_outputs": [
-                {"loss:sum": _tensor_json([output["loss"]]), "logprobs": _tensor_json(output["logprobs"])}
-                for output in outputs
+                {"loss:sum": _tensor_json([output["loss"]]), key: _tensor_json(output[key])} for output in outputs
             ],
             "metrics": forward_backward_metrics(outputs),
         }
@@ -362,4 +389,8 @@ def render_result(result: dict) -> dict:
 
 
 def _tensor_json(values: list[float]) -> dict:
-    return {"dtype": "float32", "shape": [len(values)], "data": values}
+    return {
+        "dtype": "float32",
+        "shape": [len(values)],
+        "data": values.tolist() if isinstance(values, np.ndarray) else values,
+    }

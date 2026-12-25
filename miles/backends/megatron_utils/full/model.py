@@ -45,7 +45,7 @@ import torch.distributed as dist
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.optimizer import MegatronOptimizer
 
-from miles.backends.megatron_utils import tinker_mtp, tinker_perf
+from miles.backends.megatron_utils import critic_lm_head, tinker_mtp, tinker_perf
 from miles.backends.megatron_utils.adam_params import apply_adam_params, set_clip_grad, should_veto_step
 from miles.backends.megatron_utils.checkpoint import load_checkpoint
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
@@ -70,6 +70,7 @@ from miles.backends.training_utils.replay import routing_replay
 from miles.backends.training_utils.tinker_numerics import finite_per_datum_reports
 from miles.tinker.core.utils import FULL_CHECKPOINT_META_FILENAME
 from miles.utils.argparse_utils import inplace_modify_args
+from miles.utils.args.configs.tinker import is_tinker_critic
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.dumper_utils import DumperMegatronUtil, DumperPhase
 from miles.utils.timer import Timer, timer
@@ -159,11 +160,13 @@ def forward_backward(
 
     dumper_phase_util = DumperMegatronUtil(args, model, DumperPhase.FWD_BWD, rollout_id=batch_id)
     train_mtp = getattr(args, "enable_mtp_training", False) and not forward_only
+    lm_critic = is_tinker_critic(args) and args.tinker_critic_head == "lm"
     try:
         with (
             timer(tinker_perf.ACTOR_TRAIN_TIMER) if not forward_only else nullcontext(),
             replay_ctx,
             fused_lm_head.maybe_activate(args, model),
+            critic_lm_head.prediction_labels(rollout_data) if lm_critic else nullcontext(),
             tinker_mtp.accumulate(_mtp_window) if train_mtp else nullcontext(),
             tinker_mtp.loss_context(train_mtp),
         ):
@@ -195,7 +198,14 @@ def forward_backward(
     if not forward_only:
         tinker_perf.note_unit(Timer().seq_lens)
 
-    if get_parallel_state().is_pp_last_stage:
+    parallel = get_parallel_state()
+    if is_tinker_critic(args):
+        if forward_only and nonfinite_diagnostics:
+            return {"error": "Non-finite critic predictions during scoring"}
+        # No cross-DP loss reduction is needed. The gateway sums the reconstructed real rows.
+        if parallel.cp.rank or parallel.tp.rank:
+            per_datum_outputs = []
+    elif parallel.is_pp_last_stage:
         return {"metrics": aggregate_train_losses(losses_reduced, None), "per_datum": per_datum_outputs}
     return {"metrics": {}, "per_datum": per_datum_outputs}
 

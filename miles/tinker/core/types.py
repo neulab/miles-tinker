@@ -6,6 +6,7 @@ Its target_len counts every label position, including prompt positions; loss inp
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Literal
 
 
 class CommandOp(str, Enum):
@@ -29,7 +30,13 @@ class CommandOp(str, Enum):
 
 
 # wire loss_fn_inputs key -> internal datum key
-LOSS_INPUT_KEYS = {"weights": "weights", "advantages": "advantages", "logprobs": "sampling_logprobs"}
+LOSS_INPUT_KEYS = {
+    "returns": "returns",
+    "values": "values",
+    "weights": "weights",
+    "advantages": "advantages",
+    "logprobs": "sampling_logprobs",
+}
 
 # reject missing loss inputs before they enter a shared batch
 LOSS_FN_INPUTS = {
@@ -85,7 +92,17 @@ class GatewayConfig:
     # coalesce_wait_s after the latest submit, and coalesce_max_wait_s in total; 0 disables the wait
     coalesce_wait_s: float = 0.0
     coalesce_max_wait_s: float = 2.0
+    model_role: Literal["policy", "critic"] = "policy"
+    value_head_size: int | None = None
+    critic_head: Literal["value", "lm"] = "value"
+    critic_num_bins: int = 1
+    critic_head_only: bool = False
     train_mode: str = "lora"  # "full" trains the base weights of a single model (n_slots == 1)
+
+    @property
+    def value_head_shape(self) -> list[int | None]:
+        rows = self.vocab_size if self.critic_head == "lm" else self.critic_num_bins
+        return [rows, self.value_head_size]
 
 
 @dataclass
@@ -113,6 +130,7 @@ class ModelRecord:
     slot_initialized: bool = False
     # failed publications burn their version number, leaving gaps
     next_sampler_version: int = 1
+    prediction_token_ids: list[int] | None = None
 
 
 @dataclass

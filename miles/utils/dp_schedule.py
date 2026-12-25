@@ -115,21 +115,9 @@ def build_dp_schedule(
             f"each step needs at least one sample per rank."
         )
 
-        balance_by_flops = args.balance_by_flops
-        # Shared by FLOPs-balanced packing and FLOPs-balanced distribution below.
-        workloads = _calculate_workloads(step_lengths, args) if balance_by_flops else None
         if args.use_dynamic_batch_size:
-            # Pack under the token budget: first-fit, or FLOPs-balanced partitions under
-            # --balance-by-flops (which does not enforce the token cap per micro-batch).
-            if balance_by_flops:
-                total_tokens = sum(step_lengths)
-                micro_batch_count = max(1, (total_tokens + max_per_bin - 1) // max_per_bin)
-                if micro_batch_count >= len(step_lengths):
-                    step_micro_batches = [[i] for i in range(len(step_lengths))]
-                else:
-                    step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
-            else:
-                step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
+            # Pack by token count before balancing whole micro-batches across ranks.
+            step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
             # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
@@ -161,11 +149,9 @@ def build_dp_schedule(
         # Distribute the micro-batches across DP ranks, len(step_micro_batches) / dp_size each: strided
         # round-robin, or Karmarkar-Karp on micro-batch weights (tokens under --balance-data,
         # FLOPs under --balance-by-flops).
-        if args.balance_data or balance_by_flops:
-            if balance_by_flops:
-                weights = [sum(workloads[i] for i in micro_batch) for micro_batch in step_micro_batches]
-            else:
-                weights = [sum(step_lengths[i] for i in micro_batch) for micro_batch in step_micro_batches]
+        if args.balance_data or args.balance_by_flops:
+            workloads = _calculate_workloads(step_lengths, args) if args.balance_by_flops else step_lengths
+            weights = [sum(workloads[i] for i in micro_batch) for micro_batch in step_micro_batches]
             rank_micro_batch_ids = get_seqlen_balanced_partitions(weights, dp_size, equal_size=True)
         else:
             rank_micro_batch_ids = [list(range(rank, len(step_micro_batches), dp_size)) for rank in range(dp_size)]

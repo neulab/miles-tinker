@@ -16,6 +16,7 @@ from miles.backends.training_utils.loss.hub.math_utils import (
 from miles.backends.training_utils.loss.hub.response_layout import response_layout
 from miles.backends.training_utils.loss.hub.score_centering_loss import score_centering_loss_function
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.utils.args.configs.tinker import is_tinker_critic
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
 from miles.utils.types import RolloutBatch
@@ -526,6 +527,12 @@ def get_loss_function(args: Namespace, loss_fn: str | None = None) -> LossFuncti
     if loss_fn is not None:
         from miles.backends.training_utils.loss.hub.tinker_losses import TINKER_LOSS_FUNCTIONS
 
+        if is_tinker_critic(args):
+            from miles.backends.training_utils.loss.hub.tinker_losses import ppo_value_loss_function
+
+            if loss_fn != "ppo":
+                raise ValueError("A Tinker critic requires the PPO value objective")
+            return ppo_value_loss_function
         return TINKER_LOSS_FUNCTIONS[loss_fn]
     match args.loss_type:
         case "score_centering":

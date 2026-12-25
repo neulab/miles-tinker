@@ -79,24 +79,26 @@ def _iter_response_chunks(
     response_lengths: list[int],
     max_seq_lens: list[int] | None = None,
     include_response_indices: bool,
+    apply_temperature: bool = True,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor, Sequence[int]]]:
     """Yield response logits, tokens, and original response indices per sample.
 
-    After squeezing batch dimension and applying temperature scaling, this
+    After squeezing the batch dimension and optionally scaling by temperature, this
     function extracts the logits and tokens corresponding to response segments
     for each sample (``context_parallel.iter_local_response_rows`` owns the row layout).
 
     Args:
-        logits: Model outputs with shape `[1, T, V]` (policy) or `[1, T, 1]`
-            (value). Must be float32.
+        logits: Model outputs with shape `[1, T, V]` (policy) or `[1, T, N]`
+            (critic with N outputs per token).
         args: Configuration containing `rollout_temperature` for scaling.
+        apply_temperature: Whether to scale policy logits before the precision cast.
         unconcat_tokens: List of token tensors (prompt+response) per sample.
         total_lengths: Total sequence lengths (prompt+response) per sample.
         response_lengths: Response segment lengths per sample.
 
     Yields:
         Tuple of `(logits_chunk, tokens_chunk, response_indices)`, where
-        `logits_chunk` is shape `[R, V]` (policy) or `[R, 1]` (value), and
+        `logits_chunk` is shape `[R, V]` (policy) or `[R, N]` (critic), and
         `tokens_chunk` is shape `[R]` (1D int64). `response_indices` maps every
         local row back to the full response. The mapping is empty when
         `include_response_indices` is false.
@@ -115,7 +117,7 @@ def _iter_response_chunks(
     )
 
     if args.true_on_policy_mode:
-        if logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
+        if apply_temperature and logits.size(-1) > 1 and args.rollout_temperature > 0 and args.rollout_temperature != 1.0:
             logits = logits.div(args.rollout_temperature)
         if args.backend.bf16:
             logits = logits.to(torch.bfloat16)

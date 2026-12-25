@@ -183,7 +183,10 @@ def _get_placement_group_layout(args) -> tuple[int, int]:
 
 
 def _compute_trainer_num_gpus(args) -> int:
-    num_policies = len([config for config in compute_trainer_configs(args) if config.role == ACTOR_ROLE])
+    trainers = compute_trainer_configs(args)
+    if len(trainers) == 1 and trainers[0].role == CRITIC_ROLE:
+        return args.critic_num_nodes * args.critic_num_gpus_per_node
+    num_policies = len([config for config in trainers if config.role == ACTOR_ROLE])
     return args.actor_num_nodes * args.actor_num_gpus_per_node * num_policies
 
 

@@ -12,16 +12,17 @@ def finite_per_datum_reports(outputs: list[dict]) -> tuple[list[dict], list[dict
     reports, diagnostics = [], []
     for output in outputs:
         loss = output["loss"]
-        logprobs = output["logprobs"]
+        key = "values" if "values" in output else "logprobs"
+        predictions = output[key]
         bad_loss = int(not torch.isfinite(loss).item())
-        bad_positions = (~torch.isfinite(logprobs)).nonzero().flatten()
-        bad_logprobs = bad_positions.numel()
-        if bad_loss or bad_logprobs:
+        bad_positions = (~torch.isfinite(predictions)).nonzero().flatten()
+        bad_predictions = bad_positions.numel()
+        if bad_loss or bad_predictions:
             diagnostics.append(
                 {
                     "sample_index": output["sample_index"],
                     "nonfinite_loss": bad_loss,
-                    "nonfinite_logprobs": bad_logprobs,
+                    f"nonfinite_{key}": bad_predictions,
                     "first_bad_positions": bad_positions[:8].tolist(),
                 }
             )
@@ -29,9 +30,9 @@ def finite_per_datum_reports(outputs: list[dict]) -> tuple[list[dict], list[dict
                 {
                     **output,
                     "loss": torch.nan_to_num(loss, nan=0.0, posinf=0.0, neginf=0.0),
-                    "logprobs": torch.nan_to_num(logprobs, nan=0.0, posinf=0.0, neginf=0.0),
+                    key: torch.nan_to_num(predictions, nan=0.0, posinf=0.0, neginf=0.0),
                     "nonfinite_loss": bad_loss,
-                    "nonfinite_logprobs": bad_logprobs,
+                    f"nonfinite_{key}": bad_predictions,
                 }
             )
         else:

@@ -112,6 +112,8 @@ class FakeBackend:
         )
         if failure is not None:
             return failure
+        if "returns" in slot_datums[0][1]:
+            return [{"loss": 1.0, "values": datum["returns"]} for _, datum in slot_datums]
         return [{"loss": 1.0, "logprobs": [0.0] * datum["target_len"]} for _, datum in slot_datums]
 
     async def forward_only(self, batch_id, slot_datums, loss_fn, loss_fn_config):
@@ -120,6 +122,8 @@ class FakeBackend:
         )
         if failure is not None:
             return failure
+        if loss_fn == "ppo" and "advantages" not in slot_datums[0][1]:
+            return [{"loss": 0.0, "values": [0.25] * datum["target_len"]} for _, datum in slot_datums]
         return [{"loss": 0.0, "logprobs": [0.0] * datum["target_len"]} for _, datum in slot_datums]
 
     async def optim_step(self, adam_params_by_slot):

@@ -16,12 +16,14 @@ from megatron.core.transformer.spec_utils import import_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import core_transformer_config_from_args
 
+from miles.backends.megatron_utils import critic_lm_head
 from miles.backends.megatron_utils.cp_model_config import (
     apply_context_parallel_modes,
     check_qwen_vl_mrope_patch,
     restore_per_token_loss,
 )
 from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils
+from miles.utils.args.configs.tinker import is_tinker_critic
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.args.runtime import TrainerConfig
 from miles.utils.audit_utils.witness.module import install_witness
@@ -192,7 +194,7 @@ def _builder_backed_model_config(bridge, args: TrainerConfig, role: Literal["act
     model_config = bridge.get_model_config()
     _apply_bridge_runtime_config(model_config, args)
     model_config.transformer_impl = getattr(backend, "transformer_impl", "transformer_engine")
-    if role == "critic":
+    if role == "critic" and args.tinker_critic_head != "lm":
         model_config.share_embeddings_and_output_weights = False
     model_config.finalize()
     _check_bridge_mtp_depth(model_config, args)
@@ -225,6 +227,17 @@ def _builder_backed_model_provider(bridge, args: TrainerConfig, role: Literal["a
     return wrapped_builder_provider
 
 
+def _freeze_critic_backbone(model, text_model) -> None:
+    """Run before Megatron builds DDP gradient buffers and optimizer groups."""
+    model.requires_grad_(False)
+    head = text_model.output_layer
+    head.requires_grad_(True)
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    if trainable != head.out_features * (text_model.config.hidden_size + 1):
+        raise RuntimeError(f"Expected only the critic weight and bias, got {trainable} trainable parameters")
+    logger.info("Head-only critic with %d trainable parameters per replica", trainable)
+
+
 def _finish_bridge_model(
     model,
     args: TrainerConfig,
@@ -242,10 +255,22 @@ def _finish_bridge_model(
         )
     check_qwen_vl_mrope_patch(model, args)
     _check_model_mtp(model, args)
-    if post_process and role == "critic":
-        model.output_layer = LinearForLastLayer(
-            input_size=model.config.hidden_size, output_size=1, config=model.config
-        )
+    if post_process and role == "critic" and args.tinker_critic_head == "lm":
+        critic_lm_head.install(getattr(model, "language_model", model))  # config-access-exempt: optional text backbone
+    elif post_process and role == "critic":
+        # Qwen3.5 runs the projection on the nested text backbone.
+        text_model = getattr(
+            model, "language_model", model
+        )  # config-access-exempt: only multimodal models nest the text backbone
+        hidden_size = text_model.config.hidden_size
+        head_init = {}
+        if is_tinker_critic(args):
+            std = args.tinker_critic_head_init_std
+            head_init = dict(init_std=1 / (hidden_size + 1) if std is None else std, seed=backend.seed)
+        outputs = args.tinker_critic_num_bins if is_tinker_critic(args) else 1
+        text_model.output_layer = LinearForLastLayer(hidden_size, outputs, config=text_model.config, **head_init)
+        if is_tinker_critic(args) and args.tinker_critic_head_only:
+            _freeze_critic_backbone(model, text_model)
     assert not getattr(args, "enable_witness", False), "Witness is not supported yet in this mode"
     ModelCompanionInstallationUtils.install(model=model, chunk_index=vp_stage or 0)
     # Gemma-4 and Muse Glimmer return (logits, loss_mask) when given a loss mask; keep logits only.
@@ -261,6 +286,7 @@ def _finish_bridge_model(
 
 # Adapt from https://github.com/volcengine/verl/blob/c3b20575d2bc815fcccd84bddb4c0401fc4b632b/verl/models/llama/megatron/layers/parallel_linear.py#L82
 class LinearForLastLayer(torch.nn.Linear):
+
     def __init__(
         self,
         input_size: int,
@@ -268,15 +294,32 @@ class LinearForLastLayer(torch.nn.Linear):
         *,
         config: TransformerConfig,
         bias: bool = True,
+        init_std: float = 0.02,
+        seed: int | None = None,
     ) -> None:
         super().__init__(in_features=input_size, out_features=output_size, bias=bias)
         self.sequence_parallel = config.sequence_parallel
         if self.sequence_parallel:
             self.weight.sequence_parallel = True
 
-        self.weight.data.normal_(mean=0.0, std=0.02)
-        if bias:
-            self.bias.data.zero_()
+            if bias:
+                self.bias.sequence_parallel = True
+        self.init_std = init_std
+        self.seed = seed
+        self.initialize_value_head()
+
+    @torch.no_grad()
+    def initialize_value_head(self) -> None:
+        if self.seed is None:
+            self.weight.normal_(mean=0.0, std=self.init_std)
+        else:
+            # A private generator gives all TP/DP replicas the same fresh head on every HF reset.
+            # Initialization can run on the host and a later reset on an accelerator.
+            rng = torch.Generator(device="cpu").manual_seed(self.seed)
+            initial = torch.randn(self.weight.shape, generator=rng, device="cpu", dtype=torch.float32)
+            self.weight.copy_(initial * self.init_std)
+        if self.bias is not None:
+            self.bias.zero_()
 
     def forward(
         self,
@@ -336,7 +379,7 @@ def get_model_provider_func(
             return _builder_backed_model_provider(bridge, args, role)
         provider = bridge.to_megatron_provider(load_weights=False)
         _apply_bridge_runtime_config(provider, args)
-        if role == "critic":
+        if role == "critic" and args.tinker_critic_head != "lm":
             provider.share_embeddings_and_output_weights = False
         provider.finalize()
         _check_bridge_mtp_depth(provider, args)

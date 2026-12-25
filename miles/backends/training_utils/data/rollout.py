@@ -23,6 +23,7 @@ from miles.backends.training_utils.data.token_space_media_process import (
 )
 from miles.backends.training_utils.parallel import get_parallel_state
 from miles.platforms import current_platform
+from miles.utils.args.configs.tinker import is_tinker_critic
 from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.data import get_minimum_num_micro_batch_size, padded_token_count, process_rollout_data
 from miles.utils.dp_schedule import TrainParallelConfig
@@ -145,6 +146,14 @@ def prepare_rollout_data(
         max_seq_len = (max_seq_len + pad_size - 1) // pad_size * pad_size
 
         rollout_data["max_seq_lens"] = [max_seq_len] * len(rollout_data["tokens"])
+
+    # Keep complete critic vectors until the objective slices them once for zigzag CP.
+    if is_tinker_critic(args):
+        for key in ("returns", "values", "loss_weights"):
+            if key in rollout_data:
+                rollout_data[key] = [
+                    torch.tensor(row, dtype=torch.float32, device=sample_device) for row in rollout_data[key]
+                ]
 
     # Full-response SGLang OPD fields share rollout CP slicing but retain float32 precision.
     for key in ("rollout_log_probs", "teacher_log_probs", "opd_reverse_kl"):

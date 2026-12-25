@@ -10,7 +10,7 @@ from miles.backends.training_utils.checkpoint.adapter.parametrization import bas
 from miles.ray.placement_group import create_trainer_handles
 from miles.ray.rollout.router_manager import resolve_router_addrs
 from miles.ray.specs.inference import compute_router_providers, create_inference_controller_handle
-from miles.ray.specs.train import ACTOR_ROLE, compute_trainer_configs
+from miles.ray.specs.train import ACTOR_ROLE, CRITIC_ROLE, compute_trainer_configs
 from miles.ray.train.init_request import TrainerControllerInitRequest
 from miles.tinker.arguments import configure_tinker_args, validate_tinker_args
 from miles.tinker.core.service import TinkerService
@@ -20,7 +20,7 @@ from miles.tinker.runtime import MilesBackend, take_checkpoint_root
 from miles.tinker.server.app import build_app
 from miles.tinker.server.encoding import assert_installed_sdk_version
 from miles.tinker.topk_cache import TopkCache
-from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
+from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config, compute_trainer_total_gpus
 from miles.utils.arguments import parse_args
 from miles.utils.async_utils import Disposer, with_disposer
 from miles.utils.hf_utils.config import load_hf_config
@@ -86,11 +86,25 @@ async def serve(args, *, disposer: Disposer):
     assert_installed_sdk_version()
     train_mode = getattr(args, "tinker_train_mode", "lora")
     full = train_mode == "full"
-    assert full or args.multi_lora, "serve_tinker --tinker-train-mode lora requires --multi-lora-n-adapters > 0"
     validate_tinker_args(args)
+    assert full or args.multi_lora, "serve_tinker --tinker-train-mode lora requires --multi-lora-n-adapters > 0"
     trainer_configs = compute_trainer_configs(args)
-    [actor_config] = [config for config in trainer_configs if config.role == ACTOR_ROLE]
-    ckpt_load_config = compute_trainer_ckpt_load_config(args, actor_config)
+    model_role = getattr(args, "tinker_model_role", "policy")
+    critic = model_role == "critic"
+    role = CRITIC_ROLE if critic else ACTOR_ROLE
+    [trainer_config] = [config for config in trainer_configs if config.role == role]
+    world_size = compute_trainer_total_gpus(args, role=role)
+    if args.train_backend == "megatron":
+        parallel = args.raw_megatron.base_args
+        model_size = (
+            parallel["tensor_model_parallel_size"]
+            * parallel["pipeline_model_parallel_size"]
+            * parallel["context_parallel_size"]
+        )
+        if world_size % model_size:
+            raise ValueError(f"{world_size} training GPUs must be divisible by TP × PP × CP ({model_size})")
+        dp_size = world_size // model_size
+    ckpt_load_config = compute_trainer_ckpt_load_config(args, trainer_config)
     if args.train_backend == "megatron":
         assert ckpt_load_config is not None
         assert (
@@ -122,13 +136,17 @@ async def serve(args, *, disposer: Disposer):
         max_tokens_per_datum = min(max_tokens_per_datum, trainer_token_limit)
     assert max_tokens_per_datum > 0, "trainer token budget must fit at least one padding block"
     engine_context_length = (
-        getattr(args, "rollout_max_context_len", None)
-        or args.sglang.common_value("context_length")
-        or model_max_ctx
+        model_max_ctx
+        if critic
+        else (
+            getattr(args, "rollout_max_context_len", None)
+            or args.sglang.common_value("context_length")
+            or model_max_ctx
+        )
     )
     # SGLang rejects inputs with len >= min(context_len - 1, kv_capacity - 1) - 5, assuming the KV pool
     # exceeds one context; a sequence sampled up to the window must still be accepted as a scoring prompt.
-    max_tokens_per_sample = min(max_tokens_per_datum, engine_context_length - 7)
+    max_tokens_per_sample = 0 if critic else min(max_tokens_per_datum, engine_context_length - 7)
     checkpoint_root = args.tinker_checkpoint_root
     # a second gateway on this root fails here, not after the trainer and engines start; released after they stop
     checkpoint_root_lock = take_checkpoint_root(checkpoint_root)
@@ -141,15 +159,17 @@ async def serve(args, *, disposer: Disposer):
         ckpt_load_config=ckpt_load_config,
     )
 
-    await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
-    inference_controller = create_inference_controller_handle(capability=capability)
-    await inference_controller.init()
-    disposer.add(inference_controller)
-    args.inference_runtime_mut_state.set_(await inference_controller.get_inference_runtime_immut_state())
-    init_http_client(args)
+    inference_controller = None
+    if not critic:
+        await resolve_router_addrs(args, router_providers=compute_router_providers(args, capability=capability))
+        inference_controller = create_inference_controller_handle(capability=capability)
+        await inference_controller.init()
+        disposer.add(inference_controller)
+        args.inference_runtime_mut_state.set_(await inference_controller.get_inference_runtime_immut_state())
+        init_http_client(args)
 
     trainer = create_trainer_handles(args, trainer_configs=trainer_configs, capability=capability)[
-        actor_config.trainer_id
+        trainer_config.trainer_id
     ]
     await trainer.init(trainer_request)
     disposer.add(trainer)
@@ -177,25 +197,23 @@ async def serve(args, *, disposer: Disposer):
         batch_token_budget=args.tinker_unit_token_budget,
         coalesce_wait_s=args.tinker_coalesce_wait_s,
         coalesce_max_wait_s=args.tinker_coalesce_max_wait_s,
+        model_role=model_role,
+        value_head_size=hf_config.hidden_size if critic else None,
+        critic_head=args.tinker_critic_head,
+        critic_num_bins=args.tinker_critic_num_bins,
+        critic_head_only=critic and args.tinker_critic_head_only,
         train_mode=train_mode,
     )
-    router_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
-    actor_world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
-    if args.train_backend == "megatron":
-        dp_size = actor_world_size // (
-            args.raw_megatron.base_args["tensor_model_parallel_size"]
-            * args.raw_megatron.base_args["pipeline_model_parallel_size"]
-            * args.raw_megatron.base_args["context_parallel_size"]
-        )
-    else:
+    router_url = "" if critic else f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    if args.train_backend != "megatron":
         raw_titan = getattr(args, "raw_torchtitan", None)
         tp_size = (getattr(raw_titan, "tensor_model_parallel_size", 1) if raw_titan is not None else 1) or 1
         pp_size = (getattr(raw_titan, "pipeline_model_parallel_size", 1) if raw_titan is not None else 1) or 1
         cp_size = (getattr(raw_titan, "context_parallel_size", 1) if raw_titan is not None else 1) or 1
-        dp_size = actor_world_size // (tp_size * pp_size * cp_size)
+        dp_size = world_size // (tp_size * pp_size * cp_size)
     routing_cache, full_routing_capture = _build_routing_cache(args, hf_config)
     topk_cache = _build_topk_cache(args)
-    deterministic_inference = bool(args.sglang.common_value("enable_deterministic_inference"))
+    deterministic_inference = not critic and bool(args.sglang.common_value("enable_deterministic_inference"))
     backend = MilesBackend(
         trainer,
         router_url,
@@ -210,7 +228,8 @@ async def serve(args, *, disposer: Disposer):
         ),
         context_len=engine_context_length,
         max_concurrent_samples=args.tinker_max_concurrent_samples,
-        perf_log_path=f"{checkpoint_root}/perf.jsonl",
+        perf_log_path=f"{checkpoint_root}/perf-critic.jsonl" if critic else f"{checkpoint_root}/perf.jsonl",
+        model_role=model_role,
         train_mode=train_mode,
         inference_controller=inference_controller,
         routing_cache=routing_cache,

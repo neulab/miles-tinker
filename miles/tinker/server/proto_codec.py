@@ -3,7 +3,7 @@
 import numpy as np
 
 from miles.tinker.core.types import UserInputError
-from miles.tinker.server.encoding import build_datum, forward_backward_metrics
+from miles.tinker.server.encoding import build_datum, forward_backward_metrics, prediction_key
 from tinker.proto import tinker_public_pb2 as public_pb
 
 PROTO_CONTENT_TYPE = "application/x-protobuf"
@@ -46,7 +46,13 @@ def _decode_forward_backward(message) -> dict:
             if chunk.WhichOneof("chunk") != "encoded_text":
                 raise UserInputError(f"unsupported model_input chunk type: {chunk.WhichOneof('chunk')}")
             tokens.extend(np.frombuffer(chunk.encoded_text.tokens, dtype=np.int32).tolist())
-        inputs = {name: _decode_tensor(name, tensor) for name, tensor in datum.loss_fn_inputs.items()}
+        critic = "returns" in datum.loss_fn_inputs
+        inputs = {}
+        for name, tensor in datum.loss_fn_inputs.items():
+            as_array = critic and name in ("weights", "returns", "values")
+            if as_array and list(tensor.shape) != [len(tokens)]:
+                raise UserInputError(f"datum {index}: {name} must have shape [{len(tokens)}]")
+            inputs[name] = _decode_tensor(name, tensor, as_array=as_array)
         datums.append(build_datum(tokens, inputs, index))
 
     loss_fn_config = dict(message.loss_fn_config)
@@ -71,7 +77,7 @@ def _decode_forward_backward(message) -> dict:
     return decoded
 
 
-def _decode_tensor(name: str, tensor) -> list:
+def _decode_tensor(name: str, tensor, *, as_array: bool = False) -> list | np.ndarray:
     np_dtype = _PROTO_DTYPE_TO_NUMPY.get(tensor.dtype)
     if np_dtype is None:
         raise UserInputError(f"loss_fn_inputs[{name!r}]: unsupported tensor dtype {tensor.dtype}")
@@ -79,13 +85,17 @@ def _decode_tensor(name: str, tensor) -> list:
         raise UserInputError(f"loss_fn_inputs[{name!r}]: shape {list(tensor.shape)} is not supported (1-D only)")
     encoding = tensor.WhichOneof("encoding")
     if encoding == "dense":
-        return np.frombuffer(tensor.dense, dtype=np_dtype).tolist()
+        vector = np.frombuffer(tensor.dense, dtype=np_dtype)
+        return vector if as_array else vector.tolist()
     if encoding == "sparse_csr":
         (length,) = tensor.shape
         dense = np.zeros(length, dtype=np_dtype)
         cols = np.frombuffer(tensor.sparse_csr.col_indices, dtype=np.int64)
-        dense[cols] = np.frombuffer(tensor.sparse_csr.values, dtype=np_dtype)
-        return dense.tolist()
+        values = np.frombuffer(tensor.sparse_csr.values, dtype=np_dtype)
+        if as_array and (len(cols) != len(values) or np.any(cols < 0) or np.any(cols >= length)):
+            raise UserInputError(f"{name} has invalid sparse indices or values")
+        dense[cols] = values
+        return dense if as_array else dense.tolist()
     raise UserInputError(f"loss_fn_inputs[{name!r}]: tensor without data")
 
 
@@ -97,12 +107,13 @@ def encode_forward_backward_output(result: dict) -> bytes:
     message.loss_fn_output_type = "ArrayRecord"
     outputs = result["outputs"]
     message.metrics.update(forward_backward_metrics(outputs))
+    key = prediction_key(outputs)
 
     record = message.loss_fn_outputs.add()
     record.num_datums = len(outputs)
     for field, arrays in (
         ("loss:sum", [np.asarray([output["loss"]], dtype=np.float32) for output in outputs]),
-        ("logprobs", [np.asarray(output["logprobs"], dtype=np.float32) for output in outputs]),
+        (key, [np.asarray(output[key], dtype=np.float32) for output in outputs]),
     ):
         batched = record.fields[field]
         batched.dtype = public_pb.DTYPE_FLOAT32

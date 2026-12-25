@@ -7,6 +7,7 @@ from miles.ray.specs.inference import (
 )
 from miles.ray.specs.rollout import RolloutExecutorSpec
 from miles.ray.specs.train import TrainerControllerSpec, TrainerSpec
+from miles.utils.args.configs.tinker import is_tinker_critic
 from miles.utils.workers.types import DeployComponent
 from miles.utils.workers.worker_spec import BaseServeSpec, BaseSpec
 
@@ -38,6 +39,8 @@ def _compute_all_specs(args) -> list[BaseSpec]:
         TrainerControllerSpec,
         TrainerSpec,
     ]
+    if is_tinker_critic(args):
+        spec_classes = [TrainerControllerSpec, TrainerSpec]
     return [
         spec for cls in spec_classes for config in cls.slice_configs(args) for spec in _as_list(cls.create(config))
     ]

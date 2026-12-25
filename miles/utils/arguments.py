@@ -28,6 +28,7 @@ from miles.ray.specs.train import external_trainer_controller_addrs
 from miles.rollout.checkpoint_eval import is_checkpoint_eval_fn
 from miles.rollout.reward_shaping import validate_length_penalty_args
 from miles.router.backend import RouterKind
+from miles.tinker.arguments import critic_world_size
 from miles.utils.args.configs.data import DataConfig
 from miles.utils.args.configs.fault_tolerance import _DEFAULT_FT_API_SERVER_PORT
 from miles.utils.args.configs.router import RouterConfig
@@ -312,7 +313,12 @@ def parse_args_and_get_parser(
 
         # TODO: unify this .rank and .world_size w/ indep_dp logics
         args.rank = 0
-        args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
+        if args.tinker_model_role == "critic":
+            if entry != "serve":
+                raise ValueError("--tinker-model-role critic is only valid for serve_tinker.py")
+            args.world_size = critic_world_size(args)
+        else:
+            args.world_size = args.actor_num_nodes * args.actor_num_gpus_per_node
         args = set_default_megatron_args(args)
         training_backend_arg_names.update(vars(args).keys() - previous_arg_names)
     else:
@@ -346,6 +352,15 @@ def parse_args_and_get_parser(
     if preprocess_args is not None:
         preprocess_args(args)
     miles_validate_args(args)
+
+    if args.tinker_critic_head_only and entry != "serve":
+        raise ValueError("--tinker-critic-head-only is only valid for serve_tinker.py")
+    if args.tinker_critic_head != "value" and entry != "serve":
+        raise ValueError("--tinker-critic-head is only valid for serve_tinker.py")
+    if args.tinker_critic_num_bins != 1 and entry != "serve":
+        raise ValueError("--tinker-critic-num-bins is only valid for serve_tinker.py")
+    if args.tinker_critic_head_init_std is not None and entry != "serve":
+        raise ValueError("--tinker-critic-head-init-std is only valid for serve_tinker.py")
 
     if backend == "megatron":
         previous_arg_names = set(vars(args))
@@ -1743,7 +1758,9 @@ def miles_validate_args(args):
 
     if args.debug_train_only:
         args.rollout_num_gpus = 0
-    args.starts_inference_engines = not args.debug_train_only or args.eval_num_gpus > 0
+    args.starts_inference_engines = args.tinker_model_role != "critic" and (
+        not args.debug_train_only or args.eval_num_gpus > 0
+    )
 
     if args.use_critic and not args.debug_rollout_only:
         if args.offload_train is None:

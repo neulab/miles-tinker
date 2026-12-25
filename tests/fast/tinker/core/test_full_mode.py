@@ -6,7 +6,7 @@ import asyncio
 from contextlib import suppress
 
 import pytest
-from tests.fast.tinker.harness import ADAM, await_settled, created_model, datum, fb_payload, make_service
+from tests.fast.tinker.harness import ADAM, await_settled, created_model, datum, fb_payload, make_service, model_payload
 
 from miles.tinker.core.future import DONE, FAILED
 from miles.tinker.core.types import UserInputError
@@ -126,3 +126,57 @@ async def test_optim_step_in_full_mode(full_service):
     full_service.submit("tenant", "forward_backward", fb_payload(model_id, 1, [datum()]))
     optim = full_service.submit("tenant", "optim_step", {"model_id": model_id, "seq_id": 2, "adam_params": dict(ADAM)})
     assert (await await_settled(full_service, "tenant", optim)).result["metrics"] == {"grad_norm": 0.5}
+
+
+async def test_critic_rejects_policy_checkpoints_and_sampler_requests(full_service, tmp_path):
+    model_id = await created_model(full_service)
+    save = full_service.submit("tenant", "save_state", _save_payload(model_id, 1, "policy"))
+    path = (await await_settled(full_service, "tenant", save)).result["path"]
+    critic = make_service(tmp_path, train_mode="full", model_role="critic", n_slots=1, value_head_size=8)
+    with pytest.raises(UserInputError, match="model role"):
+        critic._resolve_checkpoint_for_load("tenant", {"path": path})
+    with pytest.raises(UserInputError, match="cannot sample"):
+        critic.create_sampling_session("tenant", {})
+    with pytest.raises(UserInputError, match="cannot sample"):
+        critic.submit_sample("tenant", {})
+    assert not critic.backend.named("load_slot")
+
+
+@pytest.mark.parametrize("head_only", [False, True])
+async def test_only_critic_optimizer_restore_requires_matching_training_mode(tmp_path, head_only):
+    config = dict(train_mode="full", model_role="critic", n_slots=1, value_head_size=8)
+    service = make_service(tmp_path, **config, critic_head_only=head_only)
+    other = make_service(tmp_path, **config, critic_head_only=not head_only)
+    if head_only:
+        with pytest.raises(UserInputError, match="rank=0"):
+            service.create_model("tenant", model_payload(service, lora_config={"rank": 8}))
+    tasks = [asyncio.create_task(s.run()) for s in (service, other)]
+    try:
+        request, model_id = service.create_model("tenant", model_payload(service, lora_config={"rank": 0}))
+        assert (await await_settled(service, "tenant", request)).state == DONE
+        save = service.submit("tenant", "save_state", _save_payload(model_id, 1, "ckpt"))
+        path = (await await_settled(service, "tenant", save)).result["path"]
+        source, _ = service._resolve_checkpoint_for_load("tenant", {"path": path, "optimizer": True})
+        assert source["critic_head_only"] is head_only
+        incompatible = make_service(tmp_path, **config, critic_num_bins=101)
+        with pytest.raises(UserInputError, match="critic architecture"):
+            incompatible._resolve_checkpoint_for_load("tenant", {"path": path})
+        load = service.submit(
+            "tenant", "load_state", {"model_id": model_id, "seq_id": 2, "path": path, "optimizer": True}
+        )
+        assert (await await_settled(service, "tenant", load)).state == DONE
+        with pytest.raises(UserInputError, match="critic_head_only"):
+            other.create_model_from_weights("tenant", model_payload(other, path=path, optimizer=True))
+        assert not other.backend.named("load_slot")
+        request, other_id = other.create_model_from_weights("tenant", model_payload(other, path=path, optimizer=False))
+        assert (await await_settled(other, "tenant", request)).state == DONE
+        assert other.backend.named("load_slot")[0]["source"]["load_optimizer"] is False
+
+        payload = {"model_id": other_id, "seq_id": 1, "path": path, "optimizer": False}
+        load = other.submit("tenant", "load_state", payload)
+        assert (await await_settled(other, "tenant", load)).state == DONE
+        assert other.backend.named("load_slot")[1]["source"]["load_optimizer"] is False
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

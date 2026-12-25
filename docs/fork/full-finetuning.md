@@ -7,10 +7,119 @@ adapters. The Tinker SDKs only expose `create_lora_training_client`, so
 this page documents where the full-fine-tuning (FFT) gateway deviates from
 Tinker's LoRA semantics and why unmodified clients still work.
 
-Code: `miles/backends/megatron_utils/full/executor.py` (P2),
+Code: `miles/backends/megatron_utils/full/model.py` (P2),
 `miles/tinker/core/service.py` (`_resolve_lora_config`, `_resolve_sampler`,
 `weights_info`) and `miles/tinker/runtime.py` (P1/P2). Design notes:
 `v2_executor_full_ft_design.md` section 4, `v2_sampling_versioning.md` section 5.
+
+## Standalone critic
+
+For offline training, run `serve_tinker.py` with `--tinker-model-role critic` on its own.
+The critic runs a single Megatron trainer without a policy server, router or sampling engines.
+
+For online PPO, run the critic alongside the policy server in a separate process with
+its own GPU allocation, port and checkpoint root. Each server can use different TP, CP
+and DP sizes. Both must agree on token IDs and which prefixes each row represents.
+
+Add these options to the model and optimizer arguments for a first 8K smoke test.
+Use the Hugging Face base for initialization and set the model's dropout to zero.
+
+```bash
+--tinker-model-role critic --tinker-train-mode full --train-backend megatron \
+--megatron-to-hf-mode bridge --no-offload-train --qkv-format thd --freeze-vision-model \
+--critic-num-nodes 1 --critic-num-gpus-per-node 8 \
+--tinker-server-port 10614 --tinker-checkpoint-root "$CRITIC_ROOT" \
+--tensor-model-parallel-size 2 --sequence-parallel \
+--pipeline-model-parallel-size 1 --context-parallel-size 1 \
+--use-dynamic-batch-size --balance-data --max-tokens-per-gpu 8192 \
+--tinker-max-tokens-per-datum 8192 --tinker-unit-token-budget 4194304
+```
+
+Keep `--tinker-train-mode full` for both critic variants. By default the optimizer
+updates the entire critic except explicitly frozen modules. Add `--tinker-critic-head-only`
+to freeze the backbone and train only the linear head's weight and bias
+(`num_bins * (hidden_size + 1)` parameters). The flag leaves optimizer sharding and activation
+recomputation settings unchanged. You can omit recomputation flags because the frozen
+backbone has no backward pass. The client and loss inputs stay the same.
+
+Use `--tinker-critic-head-init-std 0.02` to set the standard deviation of the Gaussian
+weights for a fresh scalar or categorical head. Zero initializes all weights to zero.
+The bias starts at zero in either case. Loading a critic checkpoint restores its saved head.
+
+Use packed THD, PP=1 and zigzag CP. The text-only path targets dense
+Qwen3 and Qwen3.5. The example sets `--freeze-vision-model` to freeze the vision encoder
+and projection when present. Both remain trainable by default in full-model training. Leave MTP, fused vocabulary
+heads, replay, gradient overlap, parameter overlap and inference allocations disabled.
+For Qwen3.5 with CP>1 check that the installed Bridge supports `--linear-cp-mode headwise`.
+The limit per datum counts the final target token. The per-GPU limit bounds the local
+shard after padding. The unit budget controls how the scheduler groups whole rows.
+
+Use the server's pinned Tinker SDK and create one training client with `rank=0`.
+Use `loss_fn="ppo"` and pass custom float fields as FP32 `TensorData`. A model input
+`[A, B, C]` and targets `[B, C, D]` produce `[V(A), V(A B), V(A B C)]` in
+`loss_fn_outputs[i]["values"]`. Each input vector has the same length as the targets.
+
+| Operation | Inputs beyond target tokens | Effect |
+| --- | --- | --- |
+| `forward` | None | Returns values and zero loss, preserving pending gradients |
+| `forward_backward` | `returns`, nonnegative `weights` | Returns pre-update values and sums weighted losses (squared error by default) |
+| `forward_backward` with clipping | Also provide old `values` on every row | Uses the larger of the plain and clipped squared errors. The default `value_clip` radius is 0.2 |
+| `optim_step` | Adam parameters | Finalizes gradients once across all accumulated calls. Check `skipped` before advancing |
+
+For binary cross-entropy, pass `loss_fn_config={"critic_loss": "bce"}` to both
+`forward` and `forward_backward`. Both return sigmoid probabilities. Training uses
+the raw logits and requires targets in [0, 1]. Omit old `values` and `value_clip`.
+The client must keep selecting the same loss after loading weights. The checkpoint
+stores the default scalar head and the choice of loss belongs to each request.
+
+For BCE with the pretrained language model head, set `--tinker-critic-head lm` and
+`--tensor-model-parallel-size 1`. Use a bias-free linear output head and full training.
+Leave head-only training, custom head initialization and categorical bins disabled.
+For example, pass the following options on both calls for Qwen3.5's `0` and `1` tokens.
+
+```python
+loss_fn_config = {"critic_loss": "bce", "negative_token_id": 15, "positive_token_id": 16}
+```
+
+The first call selects two distinct vocabulary rows. The gateway keeps their order fixed for the
+model and saves it in the checkpoint. The critic uses their weight difference to compute the
+positive logit minus the negative logit without materializing vocabulary logits. Both rows
+receive gradients, including when the output shares the input embedding table. An untied
+head retains the full output table, its gradients and optimizer state. Use a matching head
+when loading a checkpoint. Older checkpoints use the default `--tinker-critic-head value`.
+
+For HL-Gauss, launch with `--tinker-critic-num-bins 101` and pass
+`loss_fn_config={"critic_loss": "hl_gauss", "vmin": -0.1, "vmax": 1.1}` on every call.
+The server splits the interval into equal bins. The optional positive `sigma` defaults to 0.75 times
+the bin width. Each weighted return must lie within the interval. Omit old values and clipping.
+Miles trains against normalized Gaussian bin masses and returns the softmax-weighted mean of the
+bin centers. The head width is fixed at startup. Checkpoints record that width, so use the same
+width when restoring and retain the original support in the client config.
+
+Normalize weights over the entire update on the client. Each rank checks its own
+training reports for non-finite values. If ranks disagree about skipping an update,
+gradient synchronization can hang. A failed scoring request leaves the window intact.
+Sampling and sampler exports are unavailable.
+
+Save after a successful update. The client tracks the training step and chooses whether
+to restore Adam state or load weights with a fresh optimizer. A fresh client resets the head
+along with the backbone. Both variants save the full model. Loads require the same
+role, base model and projection shape. To switch between full and head-only training
+in either direction, load weights with `optimizer=False` to start with a fresh optimizer.
+Restoring optimizer state requires the same head-only setting.
+Critic checkpoints without the head-only setting count as full-model checkpoints.
+Keep older server checkpoints separate until compatibility has been tested. Use explicit
+deletion or expiry for retention. There is no count-based pruning.
+
+`perf-critic.jsonl` uses the same `actor_train_*` metrics as the policy server.
+The gateway reports the first worker's timing and counts DP padding separately.
+Token throughput and MFU include work on DP padding. Full training estimates three
+times the forward FLOPs. Head-only training counts one backbone forward pass plus
+the projection and its weight gradient (`4 * hidden_size * num_bins` FLOPs per token combined).
+Both modes report TFLOPs/s and report MFU when the GPU peak is known.
+Verify CP parity and peak memory on your configuration before increasing the context limit.
+
+The remaining sections describe the policy gateway, including its sampling behavior.
 
 ## Single tenant, `lora_config` ignored
 
