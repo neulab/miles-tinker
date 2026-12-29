@@ -88,3 +88,16 @@ def test_creating_a_model_on_a_claimed_slot_fails(actor_and_events):
 
     with pytest.raises(AssertionError, match="slot 1 is already claimed"):
         actor.load_slot(1, 8, 16.0)
+
+
+def test_create_from_weights_loads_into_an_unclaimed_slot(actor_and_events, monkeypatch):
+    """create_training_client_from_state on a fresh trainer (a resumed run): the slot was never claimed, so the load
+    claims it at the source's alpha and loads, with nothing to release first."""
+    actor, events = actor_and_events
+    monkeypatch.setattr(lora_checkpoint, "check_load_source", lambda *args, **kwargs: (None, None))
+
+    assert actor.load_slot(2, 8, 32.0, source=_SOURCE) is None
+    assert events == [("init", 2, 32.0), ("load", "/ckpt")] and 2 in actor.slot_optimizers
+
+    actor.unload_slot(2)
+    assert actor.load_slot(2, 8, 16.0) is None, "the slot is free again after the model is unloaded"

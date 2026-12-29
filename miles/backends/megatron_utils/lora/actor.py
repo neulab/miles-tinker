@@ -81,8 +81,11 @@ class MultiLoRATrainRayActor(MegatronTrainRayActor):
             )
             if mismatch is not None:
                 return {"error": mismatch, "error_category": "user"}
-            # load_state lands in the slot create_model claimed; it is claimed again at the source's alpha
-            lora_model.unload_slot(self.adapter_slots, self.slot_optimizers.pop(slot))
+            # load_state lands in the slot create_model claimed; it is claimed again at the source's alpha. A model
+            # created from weights (tinker>=0.40 create_training_client_from_state, the resume of a restarted
+            # trainer) never claimed its slot: there is nothing to release, and the slot is claimed fresh below.
+            if slot in self.slot_optimizers:
+                lora_model.unload_slot(self.adapter_slots, self.slot_optimizers.pop(slot))
         self.slot_optimizers[slot] = lora_model.load_slot(self.args, self.model, self.adapter_slots, slot, rank, alpha)
         if source is not None:
             lora_checkpoint.load_slot(
