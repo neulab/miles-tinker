@@ -1,15 +1,19 @@
 import argparse
 
+from pydantic import Field
+
 from miles.utils.args.schema import A, Arg, BaseConfig, reset_arg
 
 
 class MtpTrainingConfig(BaseConfig):
     """Add MTP training specific arguments."""
 
+    # Worker configs forbid unknown fields. Preserve the existing wire format for
+    # jobs that use a frozen draft or no draft at all.
     train_dflash: A[
         bool,
         Arg(help="Train and publish the Glimmer DFlash-2 rollout assistant in Tinker full mode."),
-    ] = False
+    ] = Field(default=False, exclude_if=lambda enabled: not enabled)
 
     enable_mtp_training: A[
         bool,

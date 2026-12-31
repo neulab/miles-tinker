@@ -28,6 +28,7 @@ from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupCo
 from miles.backends.torchtitan_utils.arguments import build_torchtitan_parser
 from miles.backends.training_utils.data.token_space_media_process import RolloutEngineProcessorArgs
 from miles.router.backend import RouterKind
+from miles.utils.args.configs.mtp_training import MtpTrainingConfig
 from miles.utils.args.configs.router import RouterConfig
 from miles.utils.args.trainer_utils import compute_trainer_ckpt_load_config
 from miles.utils.arguments import (
@@ -2253,6 +2254,11 @@ class TestDflashTrainingValidation:
         args.sglang_speculative_accept_threshold_single = args.sglang_speculative_accept_threshold_acc = 1.0
         args.update_weight_transfer_mode = "broadcast"
         return args
+
+    def test_only_online_engines_need_the_new_worker_field(self):
+        assert "train_dflash" not in MtpTrainingConfig().model_dump()
+        encoded = MtpTrainingConfig(train_dflash=True).model_dump_json()
+        assert MtpTrainingConfig.model_validate_json(encoded).train_dflash
 
     def test_online_draft_is_opt_in(self):
         assert get_megatron_arg_parser().parse_args(REQUIRED_ARGS).train_dflash is False
