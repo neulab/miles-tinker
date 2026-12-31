@@ -113,8 +113,13 @@ def _apply_bridge_runtime_config(provider, args: TrainerConfig) -> None:
         provider.mtp_loss_scaling_factor = getattr(backend, "mtp_loss_scaling_factor", 0.2)
 
     # TEGroupedLinear rounds the routed-expert weights onto this format's grid once per forward-backward pass.
-    provider.moe_expert_fake_quant = getattr(args, "routed_expert_qat", None)
-    if provider.moe_expert_fake_quant is not None:
+    fake_quant = getattr(args, "routed_expert_qat", None)
+    # Strict Bridge configs reject even a None assignment to an undeclared field.
+    if fake_quant is not None or hasattr(
+        provider, "moe_expert_fake_quant"
+    ):  # config-access-exempt: optional Bridge field
+        provider.moe_expert_fake_quant = fake_quant
+    if fake_quant is not None:
         validate_moe_expert_fake_quant_config(provider)
 
     # MoE token dispatcher (same-name, always present)

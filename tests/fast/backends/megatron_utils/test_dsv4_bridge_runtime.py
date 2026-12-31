@@ -144,6 +144,12 @@ def test_bridge_runtime_rejects_fake_quant_without_a_first_microbatch_signal():
         _apply_bridge_runtime_config(_provider(), _runtime_args(routed_expert_qat="mxfp4", fp8=None))
 
 
+def test_bridge_runtime_does_not_create_an_unsupported_fake_quant_field():
+    provider = _ProviderWithoutFakeQuantField()
+    _apply_bridge_runtime_config(provider, _runtime_args())
+    assert not hasattr(provider, "moe_expert_fake_quant")
+
+
 def test_bridge_runtime_rejects_fake_quant_on_a_megatron_without_the_field():
     with pytest.raises(ValueError, match="no moe_expert_fake_quant field"):
         _apply_bridge_runtime_config(_ProviderWithoutFakeQuantField(), _runtime_args(routed_expert_qat="mxfp4"))

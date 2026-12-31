@@ -98,6 +98,8 @@ python examples/tinker/run_qwen3_6_35b_a3b_gateway.py \
 - Requires a Megatron-Bridge build with the builder-backed Glimmer bridge (`USE_MODEL_CONFIG_FOR_CONVERSION`), matching Megatron-LM, and `transformers>=5.15`.
 - `--context-len 131066` maps to SGLang's 131072 `max_position_embeddings` (6-token headroom).
 
+For Glimmer 1.5 with an adaptive speculative assistant, see [Online DFlash-2](../docs/fork/online-dflash.md).
+
 ### Qwen3.6-35B-A3B / Qwen3.8-27B / Qwen3.5-4B (Megatron)
 Launcher: `examples/tinker/run_qwen3_6_35b_a3b_gateway.py`
 

@@ -63,6 +63,9 @@ class WeightTransferProtocol(ABC):
     @abstractmethod
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None: ...
 
+    def send_draft(self, named_parameters: Iterator[tuple[str, torch.Tensor]]) -> None:
+        raise NotImplementedError("online DFlash requires broadcast weight transfer")
+
     def after_base_weights(self) -> None:  # noqa: B027 — optional hook
         """Hook after the base-weight stream completes (e.g. await in-flight writes)."""
 

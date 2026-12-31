@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import os
 import shlex
 import socket
@@ -8,6 +9,7 @@ import sys
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from tests.fast.fixtures.capability_fixtures import FakeBackendCapability
@@ -559,6 +561,26 @@ class TestSessionServerRouterPoolLookup:
 
 
 class TestInferenceEngineEnvVars:
+    def test_online_dflash_uses_live_context_projections_only_for_trainable_drafts(self, monkeypatch):
+        monkeypatch.delenv("SGLANG_EXTERNAL_MODEL_PACKAGE", raising=False)
+        opts = dict(tp_size=4, pp_size=1, health_check_timeout_seconds=20)
+        frozen = compute_inference_engine_env_vars(make_args(sglang_speculative_algorithm="DFLASH"), **opts)
+        assert "SGLANG_EXTERNAL_MODEL_PACKAGE" not in frozen
+
+        args = make_args(sglang_speculative_algorithm="DFLASH", train_dflash=True)
+        env = compute_inference_engine_env_vars(args, **opts)
+        # Stand in for the GPU model and exercise the actual registry entry point.
+        stock = type("DFlash2DraftModel", (), {"supports_fused_context_kv": True})
+        models = SimpleNamespace(dflash=SimpleNamespace(DFlash2DraftModel=stock))
+        with patch.dict(sys.modules, {"sglang.srt.models": models}):
+            entry = importlib.import_module(f"{env['SGLANG_EXTERNAL_MODEL_PACKAGE']}.live_dflash").EntryClass
+            assert entry.__name__ == stock.__name__ and issubclass(entry, stock)
+            assert not entry.supports_fused_context_kv and stock.supports_fused_context_kv
+
+        monkeypatch.setenv("SGLANG_EXTERNAL_MODEL_PACKAGE", "other.models")
+        with pytest.raises(ValueError, match="SGLANG_EXTERNAL_MODEL_PACKAGE"):
+            compute_inference_engine_env_vars(args, **opts)
+
     def test_an_enabled_dumper_resolves_the_sglang_environment(self, monkeypatch) -> None:
         """Enabling inference dumping must load the dumper integration and render its startup environment."""
         args = make_args(dumper_inference=["enable=true", "non_intrusive_mode=all"])

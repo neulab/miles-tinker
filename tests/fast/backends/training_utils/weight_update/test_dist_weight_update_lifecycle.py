@@ -384,3 +384,27 @@ def test_weight_sync_keeps_the_global_selector_with_group_overrides(
     begins = [kwargs for _, name, kwargs in calls if name == "begin_weight_update"]
     assert len(begins) == _ENGINE_COUNT
     assert all(kwargs["selector"] == selector for kwargs in begins)
+
+
+@pytest.mark.parametrize("online", [False, True])
+def test_dflash_weights_share_one_session_and_version(online: bool) -> None:
+    calls = []
+    updater = _make_updater(_make_engines(calls))
+    sglang = SglangConfig(models=[], base_args={"speculative_algorithm": "DFLASH"})
+    updater.args = updater.args.model_copy(update={"sglang": sglang, "train_dflash": online})
+    updater.protocol.connect = MagicMock()
+    updater.connect_rollout_engines([], None, None, [])
+    assert updater.protocol.connect.call_args.kwargs["selector"] == "target"
+
+    updater._hf_weight_iterator.iter_hf_weights.return_value = iter([["policy"]])
+    updater.protocol.send_bucket.side_effect = lambda _: calls.append((0, "policy", {}))
+    updater.protocol.send_draft = MagicMock(side_effect=lambda _: calls.append((0, "draft", {})))
+    if online:
+        updater.draft_weights = lambda: ["assistant"]
+    assert _run(updater, weight_version=7)
+    selector = "all" if online else "target"
+    assert _kwargs_of(calls, "begin_weight_update") == [{"selector": selector, "sync_base": True}] * _ENGINE_COUNT
+    assert _phases(calls) == [*_PREPARE_PHASES, "policy", *(["draft"] if online else []), *_FINALIZE_PHASES]
+    assert _kwargs_of(calls, "update_weight_version") == [{"weight_version": "7"}] * _ENGINE_COUNT
+    if online:
+        updater.protocol.send_draft.assert_called_once_with(["assistant"])

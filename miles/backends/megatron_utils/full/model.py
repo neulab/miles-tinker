@@ -41,6 +41,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
 
+import torch
 import torch.distributed as dist
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.optimizer import MegatronOptimizer
@@ -59,7 +60,7 @@ from miles.backends.megatron_utils.model import (
     setup_train_iteration_config,
 )
 from miles.backends.megatron_utils.optimizer_utils import reset_optimizer_state
-from miles.backends.training_utils.checkpoint.adapter.adapter_state import is_rank0
+from miles.backends.training_utils.checkpoint.adapter.adapter_state import agree_on_failure_context, is_rank0
 from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir, write_adapter_dir
 from miles.backends.training_utils.data.rollout import get_data_iterator
 from miles.backends.training_utils.loss.hub import fused_lm_head
@@ -84,6 +85,10 @@ SAVE_ITERATION = 1
 # weights and optimizer are still the ones the server started from.
 _state = {"pending_finalize": False, "dirty": False, "num_updates": 0, "pristine": True}
 _mtp_window = tinker_mtp.MTPWindow()
+
+
+def _online_draft(model):
+    return getattr(model[0], "online_draft", None)  # config-access-exempt: optional companion on Megatron DDP
 
 
 def reset_grad_metadata_keep_grads(model_chunks: Sequence[DDP]) -> None:
@@ -202,13 +207,30 @@ def forward_backward(
 
 def optim_step(args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, adam_params: dict) -> dict:
     mtp_metrics = {}
+    draft = _online_draft(model)
+    # Nonfinite per-datum reports are local. All ranks must either discard
+    # the window or enter the draft training collectives together.
+    if draft is not None and dist.is_initialized():
+        dirty = torch.tensor(int(_state["dirty"]), device="cpu")
+        dist.all_reduce(dirty, op=dist.ReduceOp.MAX, group=get_gloo_group())
+        _state["dirty"] = bool(dirty.item())
+    if draft is not None and not _state["dirty"]:
+        try:
+            mtp_metrics = draft.prepare(adam_params["grad_clip_norm"])
+        except Exception:
+            _state["dirty"] = True
+            raise
     if getattr(args, "enable_mtp_training", False) and _state["pending_finalize"] and not _state["dirty"]:
         mtp_metrics = _mtp_window.normalize_gradients(model, dp_group=get_parallel_state().intra_dp.group)
     with timer(tinker_perf.ACTOR_TRAIN_TIMER):
-        grad_norm, skipped = _step_accumulated_grads(model, optimizer, adam_params)
+        grad_norm, skipped = _step_accumulated_grads(
+            model, optimizer, adam_params, draft=draft if mtp_metrics.get("draft_tokens") else None
+        )
     if not skipped:
         _state["num_updates"] += 1
         _state["pristine"] = False
+        if draft is not None:
+            mtp_metrics["draft_updates"] = draft.updates
     metrics = {
         "grad_norm": grad_norm,
         "skipped": skipped,
@@ -218,7 +240,7 @@ def optim_step(args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimiz
     return {**metrics, **mtp_metrics, **tinker_perf.pop_optim_window_metrics(args)}
 
 
-def _step_accumulated_grads(model, optimizer, adam_params: dict) -> tuple[float, int]:
+def _step_accumulated_grads(model, optimizer, adam_params: dict, *, draft=None) -> tuple[float, int]:
     """Finalize once, apply this step's AdamParams, veto non-finite grads, step. Returns (grad_norm, skipped)."""
     if _state["dirty"]:
         logger.warning("optim_step: discarding a window with a failed forward_backward")
@@ -241,6 +263,8 @@ def _step_accumulated_grads(model, optimizer, adam_params: dict) -> tuple[float,
     # step() re-runs prepare_grads (an idempotent copy) then clips by config.clip_grad and all-gathers params
     update_successful, _, _ = optimizer.step()
     assert update_successful, "optimizer.step() reported failure after a finite grad norm"
+    if draft is not None:
+        draft.step(adam_params)
     ModelCompanionWeightVersionUtils.bump_weight_version(model)
     discard_grads(model, optimizer)
     return grad_norm, 0
@@ -250,6 +274,9 @@ def discard_grads(model: Sequence[DDP], optimizer: MegatronOptimizer) -> None:
     """Drop the accumulated window: zero DDP grad buffers and optimizer grads."""
     _zero_grads(model, optimizer, False)
     _mtp_window.reset()
+    draft = _online_draft(model)
+    if draft is not None:
+        draft.clear()
     _state["pending_finalize"] = False
     _state["dirty"] = False
 
@@ -270,12 +297,21 @@ def save_state(
     with write_adapter_dir(Path(root), name, tenant_digest=tenant_digest) as written:
         with backend.mutable(), inplace_modify_args(backend, {"save": str(written.path), "async_save": False}):
             save(args, SAVE_ITERATION, model, optimizer, None)
+        draft = _online_draft(model)
+        if draft is not None:
+            with agree_on_failure_context():
+                draft.save(written.path)
         if is_rank0():
             (written.path / FULL_CHECKPOINT_META_FILENAME).write_text(json.dumps(meta, indent=2))
     return written
 
 
-def load_state(args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, path: str, load_optimizer: bool) -> None:
+def load_state(
+    args: Namespace, model: Sequence[DDP], optimizer: MegatronOptimizer, path: str, load_optimizer: bool
+) -> None:
+    draft = _online_draft(model)
+    if draft is not None:
+        draft.restore(path, load_optimizer)
     # The backend owns no load fields between requests. Install and remove them
     # with the same scope used during actor initialization.
     request = MegatronCkptLoadConfig(
@@ -323,6 +359,9 @@ def reset_to_base(args: Namespace, model: Sequence[DDP], optimizer: MegatronOpti
         load_checkpoint(model, None, None, checkpointing_context={}, skip_load_to_model_and_opt=False, args=args)
     optimizer.reload_model_params()
     _reset_optimizer_state(args, optimizer)
+    draft = _online_draft(model)
+    if draft is not None:
+        draft.reset()
     _state["num_updates"] = 0
     _state["pristine"] = True
     _barrier()

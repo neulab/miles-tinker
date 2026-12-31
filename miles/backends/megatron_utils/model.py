@@ -206,9 +206,7 @@ def setup_model_and_optimizer(
     for manager in all_replay_managers:
         kept, dropped = manager.prune_to_model(model)
         if dropped:
-            logger.info(
-                f"R3 registration ({role}): pruned {dropped} discarded {manager.name} replay(s), {kept} live"
-            )
+            logger.info(f"R3 registration ({role}): pruned {dropped} discarded {manager.name} replay(s), {kept} live")
 
     if args.debug_disable_optimizer:
         if is_first_replica_megatron_main_rank():
@@ -591,9 +589,11 @@ def run_forward_backward_pass(
                 forward_kwargs.update(x)
             forward_kwargs.update(lm_head_kwargs)
 
-            output_tensor = model(
-                **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
-            )
+            draft = getattr(model_chunks[0], "online_draft", None)  # config-access-exempt: optional DDP companion
+            with draft.capture(batch) if draft is not None and not forward_only else nullcontext():
+                output_tensor = model(
+                    **forward_kwargs, fp32_output=args.loss_type not in ("policy_loss", "sft_loss", "score_centering")
+                )
             if lm_head is not None:
                 batch["lm_head"] = lm_head
 

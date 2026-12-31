@@ -261,6 +261,48 @@ def test_non_finite_grad_norm_vetoes_the_step(rig):
     assert rig.log[-2:] == ["finalize", "zero_grads"], "vetoed grads are discarded, not kept for the next window"
 
 
+@pytest.mark.parametrize("veto,tokens", [(True, 12), (False, 12), (False, 0)])
+def test_assistant_advances_only_on_supervised_committed_policy_steps(rig, veto, tokens):
+    optimizer = FakeOptimizer(grad_norm=float("nan") if veto else 0.5)
+    events = []
+    rig.model[0].online_draft = SimpleNamespace(
+        prepare=lambda clip: {"draft_tokens": tokens},
+        step=lambda params: events.append("step"),
+        clear=lambda: events.append("clear"),
+        updates=1,
+    )
+    rig.executor.forward_backward(rig.args, 1, rig.model, optimizer, {})
+    metrics = rig.executor.optim_step(rig.args, rig.model, optimizer, ADAM)
+    assert events == (["step", "clear"] if tokens and not veto else ["clear"])
+    assert metrics["draft_tokens"] == tokens and ("draft_updates" in metrics) == (not veto)
+    assert ("step" in optimizer.calls) == (not veto)
+
+
+def test_remote_dirty_window_skips_draft_collectives_and_policy_step(rig, monkeypatch):
+    executor = rig.executor
+    optimizer = FakeOptimizer()
+    events = []
+    rig.model[0].online_draft = SimpleNamespace(
+        prepare=lambda clip: pytest.fail("rank entered draft collectives"),
+        clear=lambda: events.append("clear"),
+    )
+    executor.forward_backward(rig.args, 1, rig.model, optimizer, {})
+
+    def remote_dirty(flag, *, op, group):
+        assert flag.item() == 0 and op == torch.distributed.ReduceOp.MAX
+        flag.fill_(1)
+
+    monkeypatch.setattr(
+        executor,
+        "dist",
+        SimpleNamespace(is_initialized=lambda: True, all_reduce=remote_dirty, ReduceOp=torch.distributed.ReduceOp),
+    )
+    monkeypatch.setattr(executor, "get_gloo_group", lambda: None)
+    metrics = executor.optim_step(rig.args, rig.model, optimizer, ADAM)
+    assert metrics["skipped"] == 1 and "step" not in optimizer.calls
+    assert events == ["clear"] and not executor._state["dirty"]
+
+
 def test_failed_unit_poisons_the_window(rig):
     optimizer = FakeOptimizer()
 
