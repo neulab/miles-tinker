@@ -45,6 +45,7 @@ from miles.utils.arguments import (
     _resolve_run_uuid,
     _resolve_sample_ownership_check,
     _validate_deploy_component,
+    _validate_dflash_training,
     _validate_fused_lm_head_lora_targets,
     _validate_rematerialize_param_from_master_weight,
     get_miles_extra_args_provider,
@@ -2237,6 +2238,47 @@ def test_stream_optimizer_state_page_cache_mb_reaches_only_the_adam_store(extra,
 
     with pytest.raises(AssertionError, match=match):
         miles_validate_args(args)
+
+
+class TestDflashTrainingValidation:
+    def _args(self):
+        args = get_megatron_arg_parser().parse_args(["--train-dflash", *REQUIRED_ARGS])
+        _set_megatron_parallel_sizes(args)
+        args.entry = "serve"
+        args.tinker_train_mode = "full"
+        args.rollout_external = False
+        args.sglang_speculative_algorithm = "DFLASH"
+        args.sglang_speculative_draft_model_path = "/assistant"
+        args.sglang_speculative_num_draft_tokens = 16
+        args.sglang_speculative_accept_threshold_single = args.sglang_speculative_accept_threshold_acc = 1.0
+        args.update_weight_transfer_mode = "broadcast"
+        return args
+
+    def test_online_draft_is_opt_in(self):
+        assert get_megatron_arg_parser().parse_args(REQUIRED_ARGS).train_dflash is False
+        args = self._args()
+        assert args.train_dflash
+        _validate_dflash_training(args)
+
+    @pytest.mark.parametrize(
+        "field,value,reason",
+        [
+            ("entry", "train", "Tinker"),
+            ("enable_mtp_training", True, "MTP"),
+            ("context_parallel_size", 2, "CP1"),
+            ("colocate", True, "broadcast"),
+            ("sglang_speculative_algorithm", "EAGLE", "DFLASH"),
+            ("sglang_speculative_num_draft_tokens", 3, "16-token"),
+            ("rollout_external", True, "Miles-managed"),
+            ("sglang_dp_size", 2, "non-DP"),
+            ("sglang_speculative_accept_threshold_acc", 0.8, "verification"),
+        ],
+    )
+    def test_rejects_incompatible_modes(self, field, value, reason):
+        args = self._args()
+        setattr(args, field, value)
+        with pytest.raises(ValueError, match=reason):
+            _validate_dflash_training(args)
 
 
 class TestMtpTrainingValidation:

@@ -6,6 +6,11 @@ from miles.utils.args.schema import A, Arg, BaseConfig, reset_arg
 class MtpTrainingConfig(BaseConfig):
     """Add MTP training specific arguments."""
 
+    train_dflash: A[
+        bool,
+        Arg(help="Train and publish the Glimmer DFlash-2 rollout assistant in Tinker full mode."),
+    ] = False
+
     enable_mtp_training: A[
         bool,
         Arg(

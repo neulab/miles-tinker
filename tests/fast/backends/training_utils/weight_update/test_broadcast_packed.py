@@ -177,6 +177,30 @@ def test_backing_buffer_lives_through_collective_wait_and_bucket_clears_after_re
     assert client.update_weights_from_distributed.call_args.kwargs["load_format"] == "flattened_bucket"
 
 
+def test_draft_stream_routes_only_to_assistant_and_propagates_rejection(monkeypatch):
+    updater = broadcast.UpdateWeightFromDistributed.__new__(broadcast.UpdateWeightFromDistributed)
+    updater.args = Namespace(update_weight_transfer_mode="broadcast", update_weight_buffer_size=8)
+    updater._engine_lock = nullcontext()
+    updater.group_name = "g"
+    updater._model_update_groups = object()
+    updater.rollout_engines = [object()]
+    updater._selector = "target"
+    sent = []
+
+    def send(_name, _group, _clients, bucket, *, selector, transfer_mode):
+        sent.append((selector, [name for name, _ in bucket]))
+        return []
+
+    monkeypatch.setattr(broadcast, "update_weights_from_distributed", send)
+    monkeypatch.setattr(broadcast.async_utils, "wait_futures", lambda _: [{"success": True}])
+    updater.send_bucket([("policy", torch.ones(2))])
+    updater.send_draft([("fc.weight", torch.ones(2)), ("norm.weight", torch.ones(2))])
+    assert sent == [("target", ["policy"]), ("draft", ["fc.weight"]), ("draft", ["norm.weight"])]
+    monkeypatch.setattr(broadcast.async_utils, "wait_futures", lambda _: [{"success": False}])
+    with pytest.raises(RuntimeError, match="weight sync failed"):
+        updater.send_draft([("fc.weight", torch.ones(2))])
+
+
 @pytest.mark.parametrize("backend,colocate", [("megatron", True), ("fsdp", False), ("fsdp", True)])
 def test_packed_mode_rejects_backends_that_would_ignore_it(backend, colocate):
     args = Namespace(train_backend=backend, colocate=colocate, update_weight_transfer_mode="broadcast_packed")

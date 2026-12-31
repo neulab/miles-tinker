@@ -1,6 +1,6 @@
 import socket
 from argparse import Namespace
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
 from contextlib import AbstractContextManager, nullcontext
 
@@ -14,6 +14,7 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator import Weigh
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.protocols.utils.data_replica import get_data_replica_rank_and_size
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
+from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.utils import async_utils
 from miles.utils.distributed_lock import create_world_ticket_lock
 from miles.utils.distributed_utils import init_process_group
@@ -73,7 +74,23 @@ class UpdateWeightFromDistributed(WeightTransferProtocol):
                 self.group_name, rollout_engines, engine_gpu_counts=engine_gpu_counts
             )
 
-    def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
+    def send_draft(self, named_parameters: Iterator[tuple[str, torch.Tensor]]) -> None:
+        """The draft is a separate checkpoint, not a subset of the target's HF tensors."""
+        if self._selector != "target":
+            raise RuntimeError("DFlash requires separate target and draft streams")
+        bucket = []
+        size = 0
+        for name, param in named_parameters:
+            if size and size + param.nbytes > self.args.update_weight_buffer_size:
+                self.send_bucket(bucket, draft=True)
+                size = 0
+            bucket.append((name, param.detach()))
+            size += param.nbytes
+        if not bucket:
+            raise RuntimeError("no DFlash weights to publish")
+        self.send_bucket(bucket, draft=True)
+
+    def send_bucket(self, bucket: list[tuple[str, torch.Tensor]], *, draft: bool = False) -> None:
         """Lock → broadcast → clear → unlock. Lock prevents NCCL deadlock."""
         with self._engine_lock:
             futures = update_weights_from_distributed(
@@ -81,10 +98,12 @@ class UpdateWeightFromDistributed(WeightTransferProtocol):
                 self._model_update_groups,
                 self.rollout_engines,
                 bucket,
-                selector=self._selector,
+                selector="draft" if draft else self._selector,
                 transfer_mode=self.args.update_weight_transfer_mode,
             )
-            async_utils.wait_futures(futures)
+            results = async_utils.wait_futures(futures)
+            if results:
+                check_weight_sync_results(results, is_lora=False)
             bucket.clear()
 
 

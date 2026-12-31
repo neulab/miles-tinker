@@ -1181,6 +1181,26 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
     RolloutEngineProcessorArgs.from_sglang_config(sglang, hf_checkpoint=args.hf_checkpoint)
 
 
+def _validate_dflash_training(args: argparse.Namespace) -> None:
+    """Validate the separate online assistant after resolving the engine topology."""
+    if args.entry != "serve" or args.train_backend != "megatron" or args.tinker_train_mode != "full":
+        raise ValueError("--train-dflash requires Tinker Megatron full training")
+    if args.enable_mtp_training or args.context_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
+        raise ValueError("--train-dflash requires CP1, PP1 and no integrated MTP layers")
+    if args.colocate or args.update_weight_transfer_mode not in ("broadcast", "broadcast_packed"):
+        raise ValueError("--train-dflash requires disaggregated broadcast weight updates")
+    if args.sglang_speculative_algorithm != "DFLASH" or not args.sglang_speculative_draft_model_path:
+        raise ValueError("--train-dflash needs DFLASH rollouts and a local assistant checkpoint")
+    if args.qkv_format != "thd" or args.sglang_speculative_num_draft_tokens != 16:
+        raise ValueError("--train-dflash requires packed THD and 16-token Glimmer draft blocks")
+    if args.rollout_external or not DeployComponent(args.deploy_component).deploys_own_inference_engines():
+        raise ValueError("--train-dflash requires Miles-managed engines for the live draft KV projections")
+    if args.sglang_dp_size != 1 or args.sglang_config or args.debug_skip_weight_update:
+        raise ValueError("--train-dflash requires one live, non-DP-attention rollout configuration")
+    if args.sglang_speculative_accept_threshold_single != 1 or args.sglang_speculative_accept_threshold_acc != 1:
+        raise ValueError("--train-dflash requires exact target verification")
+
+
 def miles_validate_args(args):
     from miles.backends.training_utils.weight_update.session import weight_update_selector
 
@@ -1627,7 +1647,9 @@ def miles_validate_args(args):
     if args.check_weight_update_selector is None:
         # reset_tensors scrambles every tensor it covers, so it must cover only what the sync rewrites
         args.check_weight_update_selector = weight_update_selector(
-            speculative_algorithm=args.sglang_speculative_algorithm, enable_mtp_training=args.enable_mtp_training
+            speculative_algorithm=args.sglang_speculative_algorithm,
+            enable_mtp_training=args.enable_mtp_training,
+            separate_draft=args.train_dflash,
         )
 
     # always true on offload for colocate at the moment.
@@ -2004,6 +2026,8 @@ def miles_validate_args(args):
         args.use_routing_replay = True
 
     args.rollout_external = _compute_rollout_external(args)
+    if args.train_dflash:
+        _validate_dflash_training(args)
     args.custom_inference_engine_provider_path = _compute_custom_inference_engine_provider_path(args)
 
     args.worker_comm_backend = resolve_worker_comm_backend(

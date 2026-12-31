@@ -488,4 +488,11 @@ def compute_inference_engine_env_vars(
     # Match the trainer's temperature-scaled logprobs on every worker,
     # overriding inherited environment and dumper settings.
     env_vars["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "0"
+    if args.train_dflash:
+        # SGLang's fused context KV helper packs a copy of the draft projections at
+        # startup. Register the live-weight implementation in every engine process.
+        package = "miles.backends.sglang_utils.online_dflash"
+        if os.environ.get("SGLANG_EXTERNAL_MODEL_PACKAGE") not in (None, "", package):
+            raise ValueError("--train-dflash requires exclusive use of SGLANG_EXTERNAL_MODEL_PACKAGE")
+        env_vars["SGLANG_EXTERNAL_MODEL_PACKAGE"] = package
     return env_vars

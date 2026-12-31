@@ -10,6 +10,7 @@ repo root; this directory holds the operator-facing docs.
 |---|---|
 | `FORK.md` (repo root) | fork deltas by file, base-branch strategy, fast tests, upstream sync summary |
 | `docs/fork/full-finetuning.md` | `--tinker-train-mode full`: latest-only sampler, `weights_info` compatibility, resume, memory |
+| [Online DFlash-2](online-dflash.md) | Glimmer 1.5 assistant training, live weight updates, metrics and recovery |
 | `docs/fork/acceptance.md` | the two acceptance runs (cookbook guess_number async, platoon textcraft synth) and how MFU is read |
 | `docs/fork/flags-and-launcher.md` | the `--tinker-*` and fused-head flags, serve-time validation, the Qwen3.6-35B-A3B launcher recipe and the `--sglang-*` allowlist |
 | `docs/fork/r3.md` | rollout routing replay through the gateway: `routing_id` / `routing_handle` protocol, routing cache, materialization, metrics |

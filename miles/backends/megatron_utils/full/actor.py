@@ -9,6 +9,7 @@ from contextlib import ExitStack
 
 from miles.backends.megatron_utils.actor import MegatronTrainRayActor
 from miles.backends.megatron_utils.full import model as full_model
+from miles.backends.megatron_utils.full.online_draft import OnlineDraft
 from miles.backends.training_utils.checkpoint.adapter.commit import UncommittedAdapterDir
 from miles.backends.training_utils.data.rollout import get_rollout_data
 from miles.backends.training_utils.parallel import get_parallel_state
@@ -17,6 +18,19 @@ from miles.utils.tracking_utils.structured_log import with_logs
 
 
 class FullTinkerTrainRayActor(MegatronTrainRayActor):
+    def _init_training_state(self) -> None:
+        super()._init_training_state()
+        if self.args.train_dflash:
+            if len(self.model) != 1 or self.weight_updater is None or self.hf_config.model_type != "muse_glimmer":
+                raise ValueError("online DFlash requires a single Glimmer model chunk and live rollout engines")
+            path = self.args.sglang.common_value("speculative_draft_model_path")
+            draft = OnlineDraft(self.model[0], path, get_parallel_state().tp)
+            if draft.draft.block != self.args.sglang.common_value("speculative_num_draft_tokens"):
+                raise ValueError("the assistant block size must match SGLang's draft token count")
+            # This plain object is deliberately outside Megatron's policy parameter tree.
+            self.model[0].online_draft = draft
+            self.weight_updater.draft_weights = draft.draft.named_parameters
+
     @with_logs
     def forward_backward(self, batch_id: int, rollout_data_ref: StoreObjectRef) -> dict:
         return self._run_batch(batch_id, rollout_data_ref, forward_only=False)

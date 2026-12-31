@@ -9,7 +9,7 @@ LoRA adapter pushes.
 import logging
 import random
 from argparse import Namespace
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -73,6 +73,7 @@ class WeightUpdater:
             quantization_config=quantization_config,
         )
         self.weights_getter = weights_getter
+        self.draft_weights: Callable[[], Iterator[tuple[str, torch.Tensor]]] | None = None
         self.is_lora = is_lora
         if is_lora:
             assert lora_sync_config is not None
@@ -151,14 +152,13 @@ class WeightUpdater:
         if protocol.use_weight_update_session and driver:
             maybe_pause_engines(self.args, cell_updaters)
             self._register_new_lora_adapters(protocol.rollout_engines, adapters)
-            begin_weight_update(
-                cell_updaters,
-                weight_update_selector(
-                    speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
-                    enable_mtp_training=self.args.enable_mtp_training,
-                ),
-                sync_base=sync_base,
+            # DFlash has two distinct streams inside one pause/version boundary.
+            selector = weight_update_selector(
+                speculative_algorithm=self.args.sglang.base_args["speculative_algorithm"],
+                enable_mtp_training=self.args.enable_mtp_training,
+                separate_draft=self.draft_weights is not None,
             )
+            begin_weight_update(cell_updaters, selector, sync_base=sync_base)
         _mark_cells_errored_on_any_rank(cell_updaters)
         dist.barrier(group=get_gloo_group())
 
@@ -178,6 +178,8 @@ class WeightUpdater:
                         record_lora_checksums(bucket, checksums)
                     protocol.send_bucket(bucket)
                     pbar.update(1)
+            if self.draft_weights is not None and protocol.is_sender:
+                protocol.send_draft(self.draft_weights())
             protocol.after_base_weights()
             dist.barrier(group=get_gloo_group())
         if checksums is not None:
