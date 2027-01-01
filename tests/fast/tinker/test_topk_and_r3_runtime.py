@@ -656,3 +656,45 @@ async def test_compact_dp_padding_excludes_filler_from_score_centering_and_mtp()
     batch["loss_masks"] = [torch.tensor(mask) for mask in batch["loss_masks"]]
     batch["input_loss_masks"] = torch.ones(1, 8)
     assert target_mask(batch, qkv_format="thd").tolist() == [[0, 1, 1, 0, 0, 0, 0, 0]]
+
+
+def test_topk_cache_prompt_only_sibling_misses_without_touching_lru():
+    now = [1.0]
+    cache = TopkCache(topk=2, prefix_stride=4, clock=lambda: now[0])
+    prompt = [1, 2, 3, 4, 5, 6, 7, 8]
+    ids = np.array([[10, 110], [11, 111], [12, 112]], dtype=np.int32)
+    logps = np.array([[-0.1, -1.0], [-0.2, -1.1], [-0.3, -1.2]], dtype=np.float32)
+    eid = cache.record("t", prompt, [10, 11, 12], ids, logps)
+
+    now[0] = 50.0
+    assert cache.materialize("t", prompt + [99, 98, 97]) is None
+    stats = cache.stats()
+    assert stats["prefix_fallback_hits"] == 0
+    assert stats["misses"] == 1
+    assert cache._entries[eid].last_used_at == 1.0
+
+
+def test_topk_cache_prompt_only_longer_entry_does_not_mask_covered_shorter_or_parent():
+    cache = TopkCache(topk=2, prefix_stride=4)
+    p0 = [1, 2, 3, 4]
+    g_real = [10, 11, 12, 13, 14, 15]
+    ids_real = np.arange(12, dtype=np.int32).reshape(6, 2) + 100
+    lps_real = np.full((6, 2), -0.5, dtype=np.float32)
+    long_prompt = p0 + g_real[:4] + [50, 51, 52, 53]
+    cache.record("t", long_prompt, [88, 89], np.ones((2, 2), dtype=np.int32), -np.ones((2, 2), dtype=np.float32))
+    cache.record("t", p0, g_real, ids_real, lps_real)
+
+    res = cache.materialize("t", long_prompt + [77, 78])
+    assert res is not None
+    np.testing.assert_array_equal(res[0][3:7], ids_real[:4])
+
+    # Multi-turn parent chain still recovers earlier turn when child matches only in its prompt.
+    mt_cache = TopkCache(topk=2, prefix_stride=4)
+    ids1 = np.array([[10, 110], [11, 111], [12, 112]], dtype=np.int32)
+    lps1 = np.array([[-0.1, -1.0], [-0.2, -1.1], [-0.3, -1.2]], dtype=np.float32)
+    mt_cache.record("t", p0, [10, 11, 12], ids1, lps1)
+    p2 = p0 + [10, 11, 12, 50, 51]
+    mt_cache.record("t", p2, [20, 21], np.full((2, 2), 20, dtype=np.int32), np.full((2, 2), -0.4, dtype=np.float32))
+    mt_res = mt_cache.materialize("t", p2 + [99, 98])
+    assert mt_res is not None
+    np.testing.assert_array_equal(mt_res[0][3:6], ids1)

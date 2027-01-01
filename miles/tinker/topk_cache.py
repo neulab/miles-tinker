@@ -98,6 +98,14 @@ def decode_output_top_logprobs(meta: Mapping[str, Any], k: int) -> tuple[np.ndar
     return ids, logps
 
 
+def _covered_token_span(prompt_len: int, gen_len: int, valid_limit: int, expected_t: int) -> tuple[int, int]:
+    if gen_len == 0:
+        return 0, 0
+    pos_start = max(1, prompt_len)
+    pos_end = min(prompt_len + gen_len, valid_limit, expected_t + 1)
+    return pos_start, pos_end
+
+
 @dataclass(slots=True)
 class TopkEntry:
     entry_id: int
@@ -226,7 +234,7 @@ class TopkCache:
 
         now = self._clock()
         with self._lock:
-            entry, lcp, exact = self._resolve_locked(tenant, seq)
+            entry, lcp, exact = self._resolve_locked(tenant, seq, expected_t)
             if entry is None or lcp <= 1:
                 self._misses += 1
                 return None
@@ -239,10 +247,7 @@ class TopkCache:
         out_ids = np.full((expected_t, self.topk), -1, dtype=np.int32)
         out_logps = np.full((expected_t, self.topk), -np.inf, dtype=np.float32)
         for prompt_len, gen_ids, gen_logps, valid_limit in chain:
-            if gen_ids.shape[0] == 0:
-                continue
-            pos_start = max(1, prompt_len)
-            pos_end = min(prompt_len + int(gen_ids.shape[0]), valid_limit, expected_t + 1)
+            pos_start, pos_end = _covered_token_span(prompt_len, int(gen_ids.shape[0]), valid_limit, expected_t)
             if pos_end <= pos_start:
                 continue
             src_start = pos_start - prompt_len
@@ -332,16 +337,35 @@ class TopkCache:
                 return best_entry, best_key[0]
         return None, 0
 
-    def _resolve_locked(self, tenant: str, seq: np.ndarray) -> tuple[TopkEntry | None, int, bool]:
+    def _has_covered_rows_locked(self, leaf: TopkEntry, lcp: int, expected_t: int) -> bool:
+        node: TopkEntry | None = leaf
+        valid_limit = lcp
+        while node is not None and valid_limit > 1:
+            pos_start, pos_end = _covered_token_span(
+                node.prompt_len, int(node.gen_ids.shape[0]), valid_limit, expected_t
+            )
+            if pos_end > pos_start:
+                return True
+            if node.parent_id is None:
+                break
+            valid_limit = min(valid_limit, node.parent_lcp)
+            node = self._entries.get(node.parent_id)
+        return False
+
+    def _resolve_locked(self, tenant: str, seq: np.ndarray, expected_t: int) -> tuple[TopkEntry | None, int, bool]:
         cuts = _prefix_digests(seq, self.prefix_stride)
         if not cuts:
             return None, 0, False
         # 1. Exact full-sequence match (last cut is always len(seq)).
         exact_cut_len, exact_digest = cuts[-1]
         for entry in self._live_candidates((tenant, exact_cut_len, exact_digest)):
-            if entry.tokens.size == seq.size and np.array_equal(entry.tokens, seq):
+            if (
+                entry.tokens.size == seq.size
+                and np.array_equal(entry.tokens, seq)
+                and self._has_covered_rows_locked(entry, int(seq.size), expected_t)
+            ):
                 return entry, int(seq.size), True
-        # 2. Longest verified prefix match.
+        # 2. Longest verified prefix match that covers at least one generated target row.
         for cut_len, digest in reversed(cuts):
             candidates = self._live_candidates((tenant, cut_len, digest))
             if not candidates:
@@ -350,7 +374,7 @@ class TopkCache:
             best_key = (-1, -1)
             for entry in candidates:
                 lcp = _lcp(entry.tokens, seq)
-                if lcp <= 1:
+                if lcp <= 1 or not self._has_covered_rows_locked(entry, lcp, expected_t):
                     continue
                 score = (lcp, entry.entry_id)
                 if score > best_key:
